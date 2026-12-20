@@ -1,0 +1,76 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Barlow Condensed", sans-serif;
+  --font-sans: "Plus Jakarta Sans", sans-serif;
+  --font-mono: "JetBrains Mono", monospace;
+
+  --color-canvas: #0C0E12;
+  --color-well: #07080A;
+  --color-plate: #15181F;
+  --color-plate-raised: #1C2029;
+  --color-rule: #252A36;
+  --color-ink: #ECEFF4;
+  --color-slate-muted: #7E8796;
+  --color-lock: #38BDF8;
+  --color-breach: #EF4444;
+  --color-weight: #EAB308;
+
+  --color-seat-0: #38BDF8;
+  --color-seat-1: #FB923C;
+  --color-seat-2: #4ADE80;
+  --color-seat-3: #F87171;
+}
+
+:root {
+  color-scheme: dark;
+  background-color: #0C0E12;
+  color: #ECEFF4;
+  font-family: "Plus Jakarta Sans", sans-serif;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background-color: #0C0E12;
+}
+
+.font-display {
+  font-family: "Barlow Condensed", sans-serif;
+}
+
+.font-mono-tab {
+  font-family: "JetBrains Mono", monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.cold-well {
+  background-color: #07080A;
+  border: 1px solid #1E232E;
+  box-shadow: inset 0 1px 0 rgba(0, 0, 0, 0.75);
+}
+
+.cold-plate {
+  background-color: #15181F;
+  border: 1px solid #262C38;
+}
+
+.cold-panel {
+  background-color: #0C0E12;
+  border: 1px solid #232834;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
