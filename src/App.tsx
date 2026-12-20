@@ -11,6 +11,15 @@ import { TitleLobbyOverlay } from './components/TitleLobbyOverlay';
 import { TouchPad } from './components/TouchPad';
 import { ArenaEngine, type RoundCompletionPayload } from './game/ArenaEngine';
 import { deriveSeed, deterministicBase58 } from './game/rng';
+import {
+  connectInjectedWallet,
+  detectInstalledWallets,
+  disconnectInjectedWallet,
+  fetchDevnetBalanceSol,
+  type ConnectedWalletState,
+  type WalletProviderId,
+  type WalletProviderInfo,
+} from './game/solanaWallet';
 import { SoundEngine } from './game/SoundEngine';
 import { loadSavedHistory, saveTournamentRecord, type SavedTournamentRecord } from './game/storage';
 import {
@@ -31,6 +40,7 @@ import {
 } from './game/types';
 
 const DEFAULT_PLAYLIST: GameId[] = PHASE1_GAMES.map((g) => g.id);
+const DEMO_WALLET_ADDRESS = deterministicBase58(20261222, 44);
 
 function parseInitialGameParam(): GameId | null {
   try {
@@ -49,8 +59,21 @@ export default function App() {
   const transitionTimersRef = useRef<number[]>([]);
 
   const [screen, setScreen] = useState<ScreenState>('title');
-  const [walletConnected, setWalletConnected] = useState(false);
-  const [walletAddress] = useState(() => deterministicBase58(20261222, 44));
+  const [walletProviders, setWalletProviders] = useState<WalletProviderInfo[]>(() =>
+    detectInstalledWallets(),
+  );
+  const [walletBusy, setWalletBusy] = useState(false);
+  const [wallet, setWallet] = useState<ConnectedWalletState>({
+    connected: false,
+    address: DEMO_WALLET_ADDRESS,
+    providerId: 'demo',
+    providerName: 'Demo Wallet',
+    isDemo: true,
+    balanceSol: null,
+    network: 'devnet',
+    error: null,
+  });
+
   const [cohortSize, setCohortSize] = useState(8);
   const [entryFeeSol, setEntryFeeSol] = useState(0.5);
   const [selectedPlaylist, setSelectedPlaylist] = useState<GameId[]>(DEFAULT_PLAYLIST);
@@ -66,6 +89,72 @@ export default function App() {
   const screenRef = useRef<ScreenState>('title');
   tournamentRef.current = tournament;
   screenRef.current = screen;
+
+  // Re-detect injected browser wallets shortly after mount (extensions can inject async)
+  useEffect(() => {
+    const refresh = () => setWalletProviders(detectInstalledWallets());
+    refresh();
+    const timer = window.setTimeout(refresh, 400);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  const handleConnectWallet = useCallback(async (id: WalletProviderId) => {
+    setWalletBusy(true);
+    setWallet((prev) => ({ ...prev, error: null }));
+    const res = await connectInjectedWallet(id);
+    setWalletBusy(false);
+    if (!res.ok) {
+      setWallet((prev) => ({ ...prev, error: res.error }));
+      return;
+    }
+    setWallet({
+      connected: true,
+      address: res.address,
+      providerId: id,
+      providerName: res.name,
+      isDemo: false,
+      balanceSol: res.balanceSol,
+      network: 'devnet',
+      error: null,
+    });
+  }, []);
+
+  const handleUseDemoWallet = useCallback(() => {
+    setWallet({
+      connected: true,
+      address: DEMO_WALLET_ADDRESS,
+      providerId: 'demo',
+      providerName: 'Devnet Demo Wallet',
+      isDemo: true,
+      balanceSol: 12.5,
+      network: 'devnet',
+      error: null,
+    });
+  }, []);
+
+  const handleDisconnectWallet = useCallback(async () => {
+    if (!wallet.isDemo) {
+      await disconnectInjectedWallet(wallet.providerId);
+    }
+    setWallet({
+      connected: false,
+      address: DEMO_WALLET_ADDRESS,
+      providerId: 'demo',
+      providerName: 'Demo Wallet',
+      isDemo: true,
+      balanceSol: null,
+      network: 'devnet',
+      error: null,
+    });
+  }, [wallet.isDemo, wallet.providerId]);
+
+  const handleRefreshBalance = useCallback(async () => {
+    if (!wallet.connected || wallet.isDemo) return;
+    setWalletBusy(true);
+    const bal = await fetchDevnetBalanceSol(wallet.address);
+    setWalletBusy(false);
+    setWallet((prev) => ({ ...prev, balanceSol: bal }));
+  }, [wallet.address, wallet.connected, wallet.isDemo]);
 
   const clearTransitionTimers = () => {
     transitionTimersRef.current.forEach((id) => window.clearTimeout(id));
@@ -170,7 +259,7 @@ export default function App() {
         playlist,
         cohortSize: 8,
         entryFeeSol: 0.5,
-        humanWallet: deterministicBase58(20261222, 44),
+        humanWallet: DEMO_WALLET_ADDRESS,
       });
       tournamentRef.current = t;
       setTournament(t);
@@ -212,7 +301,7 @@ export default function App() {
         playlist,
         cohortSize,
         entryFeeSol,
-        humanWallet: walletAddress,
+        humanWallet: wallet.address,
         humanHandle: 'YOU',
       });
       tournamentRef.current = t;
@@ -222,7 +311,7 @@ export default function App() {
       setScreen('playing');
       engineRef.current?.startRound(t.activeGameId, seats, roundSeed);
     },
-    [cohortSize, entryFeeSol, walletAddress],
+    [cohortSize, entryFeeSol, wallet.address],
   );
 
   const handleToggleGame = (id: GameId) => {
@@ -341,9 +430,13 @@ export default function App() {
       {/* Title / Lobby Overlay */}
       {screen === 'title' && (
         <TitleLobbyOverlay
-          walletConnected={walletConnected}
-          walletAddress={walletAddress}
-          onToggleWallet={() => setWalletConnected((w) => !w)}
+          wallet={wallet}
+          walletProviders={walletProviders}
+          walletBusy={walletBusy}
+          onConnectWallet={handleConnectWallet}
+          onUseDemoWallet={handleUseDemoWallet}
+          onDisconnectWallet={handleDisconnectWallet}
+          onRefreshBalance={handleRefreshBalance}
           cohortSize={cohortSize}
           onChangeCohort={setCohortSize}
           entryFeeSol={entryFeeSol}
@@ -370,14 +463,17 @@ export default function App() {
             muted={muted}
             onToggleMute={handleToggleMute}
             onPause={handleTogglePause}
-            onQuickPad={(idx) => engineRef.current?.triggerQuickPad(idx)}
+            onCycleBottle={() => engineRef.current?.cycleBottleSelection()}
+            onTapCircuitPad={(i) => engineRef.current?.tapCircuitPad(i)}
           />
-          {screen === 'playing' && (
-            <TouchPad
-              onMove={(dx, dz) => engineRef.current?.setVirtualMove(dx, dz)}
-              onAction={() => engineRef.current?.triggerActionLock()}
-            />
-          )}
+          {screen === 'playing' &&
+            hud.gameId !== 'bottle_chime' &&
+            hud.gameId !== 'circuit_breaker' && (
+              <TouchPad
+                onMove={(dx, dz) => engineRef.current?.setVirtualMove(dx, dz)}
+                onAction={() => engineRef.current?.triggerActionLock()}
+              />
+            )}
         </>
       )}
 

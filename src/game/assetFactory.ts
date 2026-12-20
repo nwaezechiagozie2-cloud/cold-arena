@@ -28,6 +28,8 @@ export interface BottleRig {
   liquidMesh: THREE.Mesh;
   liquidMat: THREE.MeshStandardMaterial;
   neckRingMat: THREE.MeshStandardMaterial;
+  coverMesh: THREE.Group;
+  colorHex: string;
 }
 
 /**
@@ -322,23 +324,28 @@ export function createBottleRig(
   ];
   const latheGeo = new THREE.LatheGeometry(pts, 20);
 
+  const tintColor = new THREE.Color(accentHex);
   const glassMat = isSoftwareGl
     ? new THREE.MeshStandardMaterial({
-        color: 0xdbeafe,
-        roughness: 0.12,
-        metalness: 0.15,
+        color: tintColor,
+        emissive: tintColor.clone().multiplyScalar(0.28),
+        roughness: 0.14,
+        metalness: 0.18,
         transparent: true,
-        opacity: 0.42,
+        opacity: 0.72,
         depthWrite: false,
       })
     : new THREE.MeshPhysicalMaterial({
-        color: 0xe6f4ff,
-        roughness: 0.06,
+        color: tintColor,
+        emissive: tintColor.clone().multiplyScalar(0.18),
+        roughness: 0.08,
         metalness: 0.0,
-        transmission: 0.88,
-        thickness: 0.4,
+        transmission: 0.65,
+        thickness: 0.45,
         ior: 1.5,
         clearcoat: 1.0,
+        attenuationColor: tintColor,
+        attenuationDistance: 1.2,
         depthWrite: false,
       });
 
@@ -347,13 +354,13 @@ export function createBottleRig(
   bottleMesh.castShadow = !isSoftwareGl;
   group.add(bottleMesh);
 
-  // Inner liquid column height corresponds visually to pitch (higher pitch = less water / wait — bottle chime acoustics: more air column = lower? Let's make height clearly distinct per bottle!)
-  const liquidH = 0.22 + (1 - pitchNormalized01) * 0.62;
+  // Inner liquid column height corresponds visually to pitch
+  const liquidH = 0.28 + (1 - pitchNormalized01) * 0.62;
   const liquidMat = new THREE.MeshStandardMaterial({
-    color: new THREE.Color(accentHex),
-    emissive: new THREE.Color(accentHex),
-    emissiveIntensity: 0.35,
-    roughness: 0.22,
+    color: tintColor,
+    emissive: tintColor,
+    emissiveIntensity: 0.55,
+    roughness: 0.2,
     metalness: 0.05,
   });
   const liquidMesh = new THREE.Mesh(
@@ -364,26 +371,57 @@ export function createBottleRig(
   liquidMesh.renderOrder = 1;
   group.add(liquidMesh);
 
-  // Brass acoustic collar ring around neck
+  // Colored collar ring around neck
   const neckRingMat = new THREE.MeshStandardMaterial({
-    color: 0xeab308,
-    emissive: 0xeab308,
-    emissiveIntensity: 0.15,
+    color: tintColor,
+    emissive: tintColor,
+    emissiveIntensity: 0.45,
     roughness: 0.25,
-    metalness: 0.9,
+    metalness: 0.8,
   });
-  const neckRing = new THREE.Mesh(new THREE.TorusGeometry(0.18, 0.035, 8, 20), neckRingMat);
+  const neckRing = new THREE.Mesh(new THREE.TorusGeometry(0.18, 0.042, 8, 20), neckRingMat);
   neckRing.rotation.x = Math.PI / 2;
   neckRing.position.y = 1.48;
   group.add(neckRing);
 
   // Weighted dark marble pedestal base
   const ped = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.42, 0.46, 0.1, 20),
+    new THREE.CylinderGeometry(0.44, 0.48, 0.1, 20),
     new THREE.MeshStandardMaterial({ color: 0x1b1f27, roughness: 0.55, metalness: 0.4 }),
   );
   ped.position.y = -0.05;
   group.add(ped);
 
-  return { group, glassMat, liquidMesh, liquidMat, neckRingMat };
+  // Opaque matte steel cover hood (starts raised at y=3.6; slides down to y=0 to conceal bottle!)
+  const coverMesh = new THREE.Group();
+  const hoodMat = new THREE.MeshStandardMaterial({
+    color: 0x1f242e,
+    roughness: 0.46,
+    metalness: 0.72,
+  });
+  const hoodBody = new THREE.Mesh(new THREE.CylinderGeometry(0.44, 0.48, 1.78, 22), hoodMat);
+  hoodBody.position.y = 0.89;
+  hoodBody.castShadow = !isSoftwareGl;
+  coverMesh.add(hoodBody);
+
+  const hoodCap = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.45, 0.45, 0.12, 22),
+    new THREE.MeshStandardMaterial({ color: 0x353d4d, roughness: 0.35, metalness: 0.82 }),
+  );
+  hoodCap.position.y = 1.78;
+  coverMesh.add(hoodCap);
+
+  const knob = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.12, 0.16, 0.2, 14),
+    new THREE.MeshStandardMaterial({ color: 0x7e8796, roughness: 0.3, metalness: 0.85 }),
+  );
+  knob.position.y = 1.92;
+  coverMesh.add(knob);
+
+  coverMesh.position.y = 3.8;
+  coverMesh.visible = false;
+  coverMesh.renderOrder = 5;
+  group.add(coverMesh);
+
+  return { group, glassMat, liquidMesh, liquidMat, neckRingMat, coverMesh, colorHex: accentHex };
 }

@@ -172,88 +172,79 @@ export function simulateOffscreenRoundScore(
 
   switch (gameId) {
     case 'circuit_breaker': {
-      // 8 ticks: +25 valid, -15 breach
+      // ~16 rapid-fire micro-ticks with speed/streak bonus & reverse-rule breaches
       let score = 0;
       let ok = 0;
-      for (let t = 0; t < 8; t++) {
+      let streak = 0;
+      for (let t = 0; t < 16; t++) {
         if (rng() < 0.42 + skill * 0.46) {
-          score += 25;
+          score += 25 + Math.round(rng() * 14) + Math.min(20, streak * 5);
+          streak++;
           ok++;
         } else {
-          score -= 15;
+          score -= 20;
+          streak = 0;
         }
       }
       return {
         rawDelta: score,
-        submittedAtMs: Math.round(24000 + rng() * 5600),
-        ruling: `${ok}/8 LOCK`,
+        submittedAtMs: Math.round(28000 + rng() * 15000),
+        ruling: `${ok}/16 LOCK`,
       };
     }
     case 'bottle_chime': {
-      // 4 waves: +10..40 valid, 0 VOID
-      let score = 0;
-      let hits = 0;
-      for (let w = 0; w < 4; w++) {
-        if (rng() < 0.35 + skill * 0.5) {
-          const delayMs = Math.round((1.0 - skill * 0.65) * 1400 + rng() * 900);
-          score += Math.max(10, 40 - Math.floor(delayMs / 100));
-          hits++;
-        }
+      // 3 rounds: first player to select correct bottle wins 1 pt
+      let wins = 0;
+      for (let w = 0; w < 3; w++) {
+        if (rng() < 0.14 + skill * 0.24) wins++;
       }
       return {
-        rawDelta: score,
-        submittedAtMs: Math.round(18000 + rng() * 9500),
-        ruling: `${hits}/4 MATCH`,
+        rawDelta: wins,
+        submittedAtMs: Math.round(18000 + rng() * 14000),
+        ruling: `${wins}/3 WON`,
       };
     }
     case 'ebb_flow': {
-      // ~12 cues: +20 each
-      let score = 0;
-      let ok = 0;
-      for (let c = 0; c < 11; c++) {
-        if (rng() < 0.4 + skill * 0.48) {
-          score += 20;
-          ok++;
-        }
+      // Elimination waves across 60s
+      let survived = 0;
+      let alive = true;
+      for (let c = 0; c < 12 && alive; c++) {
+        if (rng() < 0.68 + skill * 0.26) survived++;
+        else alive = false;
       }
+      const raw = survived * 20 + (alive ? 40 : 0);
       return {
-        rawDelta: score,
-        submittedAtMs: Math.round(25000 + rng() * 4800),
-        ruling: `${ok}/11 LANE`,
+        rawDelta: raw,
+        submittedAtMs: Math.round(25000 + rng() * 32000),
+        ruling: alive ? 'SURVIVED' : `OUT W${survived + 1}`,
       };
     }
     case 'trapdoor_memory': {
-      // 3 waves: +50 survived
-      let score = 0;
+      // Escalating elimination waves (3 -> 4 -> 5 -> 6 -> 7 -> 8)
       let survived = 0;
-      for (let w = 0; w < 3; w++) {
-        if (rng() < 0.25 + skill * 0.62) {
-          score += 50;
-          survived++;
-        }
+      let alive = true;
+      for (let w = 0; w < 6 && alive; w++) {
+        if (rng() < 0.56 + skill * 0.34) survived++;
+        else alive = false;
       }
       return {
-        rawDelta: score,
-        submittedAtMs: Math.round(21000 + rng() * 8200),
-        ruling: `${survived}/3 SAFE`,
+        rawDelta: survived * 50 + (alive ? 40 : 0),
+        submittedAtMs: Math.round(22000 + rng() * 55000),
+        ruling: alive ? 'SURVIVED' : `DROPPED W${survived + 1}`,
       };
     }
     case 'hot_potato': {
-      // 2 fuses: +60 survivor, 0 detonated
-      let score = 0;
-      let booms = 0;
-      for (let f = 0; f < 2; f++) {
-        const surviveProb = 0.62 + skill * 0.25;
-        if (rng() < surviveProb) {
-          score += 60;
-        } else {
-          booms++;
-        }
+      // Elimination fuses (up to 3 fuses)
+      let survived = 0;
+      let alive = true;
+      for (let f = 0; f < 3 && alive; f++) {
+        if (rng() < 0.62 + skill * 0.24) survived++;
+        else alive = false;
       }
       return {
-        rawDelta: score,
-        submittedAtMs: Math.round(29000 + rng() * 900),
-        ruling: booms === 0 ? '2/2 SURVIVED' : `${booms} DETONATED`,
+        rawDelta: survived * 60 + (alive ? 40 : 0),
+        submittedAtMs: Math.round(28000 + rng() * 16000),
+        ruling: alive ? 'LAST STANDING' : `ELIMINATED F${survived + 1}`,
       };
     }
   }
@@ -350,17 +341,18 @@ export function createTournament(params: {
     amountSol: params.entryFeeSol,
     txSignature: deterministicBase58(deriveSeed(seed, 'dep', p.id), 64),
     timestampMs: nowMs + idx * 120,
-    note: p.isBot ? 'Entry fee escrowed (bot seat)' : 'Entry fee deposited to TreasuryVault PDA',
+    note: p.isBot ? 'Entry fee escrowed (bot seat · simulated)' : 'Entry fee logged (local simulation ledger)',
   }));
 
+  const firstGame = params.playlist[0];
   return {
     id,
     seed,
     status: 'active',
     playlist: [...params.playlist],
     roundIdx: 0,
-    activeGameId: params.playlist[0],
-    deadlineMs: nowMs + 30_000,
+    activeGameId: firstGame,
+    deadlineMs: nowMs + GAME_SPEC_MAP[firstGame].roundDurationMs,
     entryFeeSol: params.entryFeeSol,
     potTotalSol,
     cohortSize: participants.length,
@@ -457,10 +449,11 @@ export function advanceToNextRound(
   if (nextRoundIdx >= tournament.playlist.length) {
     return { ...tournament, status: 'settled' };
   }
+  const nextGame = tournament.playlist[nextRoundIdx];
   return {
     ...tournament,
     roundIdx: nextRoundIdx,
-    activeGameId: tournament.playlist[nextRoundIdx],
-    deadlineMs: nowMs + 30_000,
+    activeGameId: nextGame,
+    deadlineMs: nowMs + GAME_SPEC_MAP[nextGame].roundDurationMs,
   };
 }

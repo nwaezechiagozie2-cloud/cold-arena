@@ -47,6 +47,7 @@ export interface GameSpec {
   index: number;
   title: string;
   arenaName: string;
+  roundDurationMs: number;
   weightBps: number;
   weightLabel: string;
   ruleSummary: string;
@@ -60,11 +61,12 @@ export const PHASE1_GAMES: readonly GameSpec[] = [
     index: 1,
     title: 'Circuit Breaker',
     arenaName: 'High-Voltage Substation Floor',
+    roundDurationMs: 45_000,
     weightBps: 10000,
     weightLabel: '1.0x',
     ruleSummary:
-      'Every 3.5s flips the rule plate: Highest Value, Ink Color Over Word, or Freeze. Stand on the valid pad at lock (+25) or hold still on Freeze.',
-    controlsHint: 'WASD / Arrows Move · Space Lock',
+      'Fast-paced reverse-rule tapping gauntlet (45s): rules flip mid-tick between HIGHEST, LOWEST, INK COLOR, WORD TEXT, and FREEZE (do NOT tap!). Streaks & speed win bonus points.',
+    controlsHint: 'Click / Tap or Keys 1–4 · Hold Still on FREEZE',
     accentHex: '#38BDF8',
   },
   {
@@ -72,11 +74,12 @@ export const PHASE1_GAMES: readonly GameSpec[] = [
     index: 2,
     title: 'Bottle Chime',
     arenaName: 'Dark Acoustic Broadcast Stage',
+    roundDurationMs: 60_000,
     weightBps: 12500,
     weightLabel: '1.25x',
     ruleSummary:
-      'Match the reference chime pitch against the three struck glass bottles. Sprint onto pad 1, 2, or 3 fastest (+40 minus 1 per 100ms).',
-    controlsHint: 'WASD / Arrows Move · 1/2/3 Quick Pad · Space Lock',
+      '3 colored bottles play first, then get covered before the target note rings out. Cycle your empty box — whichever bottle stays in your box when time locks is your choice! Fastest correct wins +1 pt (3 rounds).',
+    controlsHint: 'Space / Change Bottle to Cycle (No Confirm Needed)',
     accentHex: '#EAB308',
   },
   {
@@ -84,10 +87,11 @@ export const PHASE1_GAMES: readonly GameSpec[] = [
     index: 3,
     title: 'Ebb & Flow',
     arenaName: 'Automated Sorting Concourse',
+    roundDurationMs: 60_000,
     weightBps: 12500,
     weightLabel: '1.25x',
     ruleSummary:
-      'Cyan cue follows the arrow heading; Amber cue follows the swarm drift. Enter the matching lane bay before lock (+20). Speed accelerates from 3.0s to 1.4s.',
+      'Elimination mode (60s): Cyan follows arrows, Amber follows drift. Miss the right lane before lock and you are eliminated! Last standing wins.',
     controlsHint: 'WASD / Arrows Move to Lane',
     accentHex: '#4ADE80',
   },
@@ -96,11 +100,12 @@ export const PHASE1_GAMES: readonly GameSpec[] = [
     index: 4,
     title: 'Trapdoor Memory',
     arenaName: 'Molten Foundry Containment Pit',
+    roundDurationMs: 90_000,
     weightBps: 15000,
     weightLabel: '1.5x',
     ruleSummary:
-      '3s Reveal target icon across 16 hatches, 3s Hide & visible kinetic tile swaps, then sprint to a safe target tile before non-targets hinge open (+50/wave).',
-    controlsHint: 'WASD / Arrows Sprint to Target Tile',
+      'Elimination mode: Every round reshuffles all objects and scales revealed tiles from 3 -> 4 -> 5 -> 6 -> 7 -> 8 across 4 flashes. Sprint to the target square or fall!',
+    controlsHint: 'WASD / Arrows Sprint to Target Square',
     accentHex: '#FB923C',
   },
   {
@@ -108,10 +113,11 @@ export const PHASE1_GAMES: readonly GameSpec[] = [
     index: 5,
     title: 'Hot Potato',
     arenaName: 'High-Altitude Rooftop Helipad',
+    roundDurationMs: 45_000,
     weightBps: 12500,
     weightLabel: '1.25x',
     ruleSummary:
-      'Seeded bomb carrier gets +10% speed. Collide (dist < 0.78) to pass the bomb (0.6s tag-back cooldown). Two 15s fuses: survivors +60, carrier 0.',
+      'Elimination mode: Seeded carrier gets +10% speed. Collide (dist < 0.78) to pass the bomb before detonation blows you out! Last survivor wins.',
     controlsHint: 'WASD / Arrows Move · Space Burst Step',
     accentHex: '#F87171',
   },
@@ -211,9 +217,50 @@ export interface LiveSeatHud {
   roundRaw: number;
   totalWeighted: number;
   globalRank: number;
-  statusTag: string; // e.g., 'LOCKED', 'VOID', 'CARRIER', 'DROPPED', 'SAFE'
+  statusTag: string; // e.g., 'LOCKED', 'VOID', 'CARRIER', 'ELIMINATED', 'SAFE'
   hasBomb?: boolean;
+  eliminated?: boolean;
   lockedPad?: number | null;
+}
+
+export type CircuitRuleMode = 'HIGHEST' | 'LOWEST' | 'INK' | 'WORD' | 'FREEZE';
+
+export interface CircuitTapPadHud {
+  index: number;
+  value: number;
+  word: string;
+  inkHex: string;
+  inkName: string;
+}
+
+export interface CircuitTapHud {
+  mode: CircuitRuleMode;
+  targetLabel: string;
+  targetColorHex: string;
+  tickRemainingMs: number;
+  tickDurationMs: number;
+  flipped: boolean;
+  streak: number;
+  lastReactionMs: number | null;
+  humanChoice: number | null;
+  humanResult: 'pending' | 'ok' | 'bad' | 'held' | 'breach';
+  validPadIndex: number; // only revealed after human locks or tick resolves
+  pads: CircuitTapPadHud[];
+}
+
+export interface BottleSelectionHud {
+  phase: 'playing_bottles' | 'covering' | 'playing_target' | 'selecting' | 'reveal';
+  roundNumber: number; // 1..3
+  totalRounds: number; // 3
+  bottlesColors: string[];
+  bottlesNames: string[];
+  selectedIndex: number | null; // null = empty box initially; whichever bottle sits here is your choice!
+  selectRemainingMs: number;
+  selectWindowMs: number;
+  winnerHandle: string | null;
+  revealCorrectIndex: number | null;
+  targetHz: number;
+  seatPicked: boolean[];
 }
 
 export interface ArenaHudSnapshot {
@@ -228,6 +275,8 @@ export interface ArenaHudSnapshot {
   waveProgress: number; // 0..1
   seats: LiveSeatHud[];
   bannerFlash: { text: string; tone: 'ok' | 'bad' | 'info' | 'warn'; id: number } | null;
+  intensityFlash?: 'freeze' | 'flip' | 'breach' | 'urgent' | null;
+  bottleSelection?: BottleSelectionHud;
   pitchBar?: {
     targetHz: number;
     bottlesHz: number[];
@@ -237,21 +286,21 @@ export interface ArenaHudSnapshot {
     fuseNumber: number;
     fuseRemainingMs: number;
     carrierSeatIndex: number;
+    survivorsLeft: number;
   };
   trapdoorCue?: {
-    targetIcon: TrapdoorIcon;
-    phase: 'reveal' | 'hide' | 'swap' | 'sprint' | 'drop';
+    targetIcon: TrapdoorIcon | null;
+    phase: 'reveal' | 'sprint' | 'drop';
+    revealBeat: number; // 1..4
+    flashCount: number; // 3, 4, 5, 6, 7, 8
+    waveNumber: number;
   };
-  circuitCue?: {
-    mode: 'HIGHEST' | 'INK' | 'FREEZE';
-    targetLabel: string;
-    targetColorHex: string;
-    tickRemainingMs: number;
-  };
+  circuitCue?: CircuitTapHud;
   ebbCue?: {
     mode: 'ARROWS' | 'DRIFT';
     arrowDir: Direction;
     driftDir: Direction;
     intervalMs: number;
+    survivorsLeft: number;
   };
 }

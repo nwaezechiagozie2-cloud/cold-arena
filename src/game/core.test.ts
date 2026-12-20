@@ -104,13 +104,19 @@ test('resolveCircleAabb keeps runners outside crate footprint', () => {
 });
 
 test('Circuit Breaker, Bottle Chime, Ebb & Flow, Trapdoor Memory, and Hot Potato are deterministic', () => {
-  const cb1 = generateCircuitTick(500, 0);
-  const cb2 = generateCircuitTick(500, 0);
+  const cb1 = generateCircuitTick(500, 0, 0);
+  const cb2 = generateCircuitTick(500, 0, 0);
   assert.deepEqual(cb1, cb2);
-  assert.equal(scoreCircuitTick(cb1, cb1.validPadIndex, false).delta, 25);
-  assert.equal(scoreCircuitTick(cb1, (cb1.validPadIndex + 1) % 4, false).delta, -15);
-  assert.equal(scoreCircuitTick({ ...cb1, mode: 'FREEZE', validPadIndex: -1 }, 0, true).delta, -15);
-  assert.equal(scoreCircuitTick({ ...cb1, mode: 'FREEZE', validPadIndex: -1 }, 0, false).delta, 25);
+  assert.equal(cb1.durationMs, 3200);
+  const cbLate = generateCircuitTick(500, 12, 42000);
+  assert.equal(cbLate.durationMs, 1750);
+  const fastOk = scoreCircuitTick(cb1, cb1.validPadIndex, false, 100, 0, false);
+  assert.ok(fastOk.delta >= 40);
+  assert.equal(fastOk.nextStreak, 1);
+  assert.equal(scoreCircuitTick(cb1, (cb1.validPadIndex + 1) % 4, false, 500, 3, false).delta, -20);
+  assert.equal(scoreCircuitTick(cb1, (cb1.validPadIndex + 1) % 4, false, 500, 3, false).nextStreak, 0);
+  assert.equal(scoreCircuitTick({ ...cb1, mode: 'FREEZE', validPadIndex: -1 }, 0, true, 200, 2, false).delta, -25);
+  assert.equal(scoreCircuitTick({ ...cb1, mode: 'FREEZE', validPadIndex: -1 }, -1, false, 0, 2, false).delta, 35);
 
   const bc = generateBottleWave(777, 1);
   assert.equal(bc.bottlesHz[bc.correctIndex], bc.targetHz);
@@ -120,15 +126,31 @@ test('Circuit Breaker, Bottle Chime, Ebb & Flow, Trapdoor Memory, and Hot Potato
   assert.equal(scoreBottleMatch(false, 100).delta, 0);
 
   const ef = generateEbbCue(888, 0, 0);
-  assert.equal(ef.intervalMs, 3000);
-  const efLate = generateEbbCue(888, 5, 28000);
-  assert.equal(efLate.intervalMs, 1400);
+  assert.equal(ef.intervalMs, 3800);
+  const efLate = generateEbbCue(888, 5, 56000);
+  assert.equal(efLate.intervalMs, 1800);
 
-  const tm = generateTrapdoorWave(999, 0);
-  assert.equal(tm.initialIcons.length, 16);
-  assert.equal(tm.safeSlots.length, 4);
-  for (const s of tm.safeSlots) {
-    assert.equal(tm.finalIcons[s], tm.targetIcon);
+  // Trapdoor Memory scales 3 -> 4 -> 5 -> 6 -> 7 -> 8 and reshuffles positions each round!
+  const tm0 = generateTrapdoorWave(999, 0);
+  assert.equal(tm0.icons.length, 16);
+  assert.equal(tm0.safeSlots.length, 4);
+  assert.equal(tm0.revealBatches.length, 4);
+  assert.equal(tm0.flashCount, 3);
+  assert.equal(tm0.revealBatches[0].length, 3);
+  const revealedFlat = new Set(tm0.revealBatches.flat());
+  assert.ok(tm0.safeSlots.filter((s) => revealedFlat.has(s)).length >= 2);
+  for (const s of tm0.safeSlots) {
+    assert.equal(tm0.icons[s], tm0.targetIcon);
+  }
+
+  let prev = tm0.icons;
+  for (let w = 1; w <= 5; w++) {
+    const tmW = generateTrapdoorWave(999, w, prev);
+    assert.equal(tmW.flashCount, 3 + w);
+    assert.equal(tmW.revealBatches[0].length, 3 + w);
+    const sameCount = tmW.icons.filter((ic, idx) => ic === prev[idx]).length;
+    assert.ok(sameCount <= 6, `Wave ${w} should move objects (sameCount=${sameCount})`);
+    prev = tmW.icons;
   }
 
   assert.equal(seededInitialCarrier(123, 0), seededInitialCarrier(123, 0));

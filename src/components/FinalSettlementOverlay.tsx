@@ -27,7 +27,7 @@ export function FinalSettlementOverlay({
         <div className="p-5 border-b border-[#232834] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <div className="font-mono-tab text-[11px] text-[#EAB308]">
-              {tournament.id} · Final Settlement · Treasury Disbursed
+              {tournament.id} · Simulated Local Settlement · 60/30/10 Ledger
             </div>
             <h2 className="font-display text-3xl sm:text-4xl font-bold text-[#ECEFF4] tracking-wide mt-0.5">
               {human && human.globalRank <= 3

@@ -1,5 +1,5 @@
 import { deriveSeed, mulberry32, shuffleDeterministic } from './rng';
-import type { Direction, TrapdoorIcon } from './types';
+import type { CircuitRuleMode, Direction, TrapdoorIcon } from './types';
 
 export interface Aabb {
   minX: number;
@@ -94,10 +94,16 @@ export const CIRCUIT_COLORS = [
 ] as const;
 
 export interface CircuitTickSpec {
-  mode: 'HIGHEST' | 'INK' | 'FREEZE';
+  mode: CircuitRuleMode;
   targetLabel: string;
   targetColorHex: string;
   validPadIndex: number; // -1 for FREEZE
+  durationMs: number;
+  flipAtFraction: number | null; // e.g., 0.44 => mid-tick rule flip!
+  flippedMode?: CircuitRuleMode;
+  flippedTargetLabel?: string;
+  flippedTargetColorHex?: string;
+  flippedValidPadIndex?: number;
   pads: {
     value: number;
     word: string;
@@ -106,14 +112,20 @@ export interface CircuitTickSpec {
   }[];
 }
 
-export function generateCircuitTick(seed: number, tickIndex: number): CircuitTickSpec {
+export function generateCircuitTick(
+  seed: number,
+  tickIndex: number,
+  elapsedMs = 0,
+): CircuitTickSpec {
   const rng = mulberry32(deriveSeed(seed, 'cb', tickIndex));
-  const modes: ('HIGHEST' | 'INK' | 'FREEZE')[] = ['HIGHEST', 'INK', 'FREEZE'];
-  const mode = tickIndex === 0 ? 'HIGHEST' : modes[Math.floor(rng() * modes.length)];
+  const modes: CircuitRuleMode[] = ['HIGHEST', 'LOWEST', 'INK', 'WORD', 'FREEZE'];
+  const mode: CircuitRuleMode =
+    tickIndex === 0 ? 'HIGHEST' : modes[Math.floor(rng() * modes.length)];
 
-  const values = shuffleDeterministic([18, 29, 44, 57, 68, 76, 84, 93], rng).slice(0, 4);
+  const values = shuffleDeterministic([14, 23, 37, 48, 59, 68, 77, 86, 94], rng).slice(0, 4);
   const inkOrder = shuffleDeterministic([0, 1, 2, 3], rng);
-  const wordOrder = shuffleDeterministic([0, 1, 2, 3], rng);
+  // Ensure Stroop conflict: rotate words so word != ink whenever possible
+  const wordOrder = [inkOrder[1], inkOrder[2], inkOrder[3], inkOrder[0]];
 
   const pads = [0, 1, 2, 3].map((i) => ({
     value: values[i],
@@ -122,38 +134,82 @@ export function generateCircuitTick(seed: number, tickIndex: number): CircuitTic
     inkName: CIRCUIT_COLORS[inkOrder[i]].name,
   }));
 
-  if (mode === 'HIGHEST') {
-    let bestIdx = 0;
-    for (let i = 1; i < 4; i++) {
-      if (pads[i].value > pads[bestIdx].value) bestIdx = i;
-    }
-    return {
-      mode,
-      targetLabel: 'HIGHEST VALUE',
-      targetColorHex: '#38BDF8',
-      validPadIndex: bestIdx,
-      pads,
-    };
-  }
+  // Aggressive escalation across 45s gauntlet: 3200ms -> 1750ms
+  const progress = Math.max(0, Math.min(1, elapsedMs / 42000));
+  const durationMs = Math.round(3200 - progress * 1450);
 
-  if (mode === 'INK') {
-    const targetColorIdx = Math.floor(rng() * 4);
-    const targetColor = CIRCUIT_COLORS[targetColorIdx];
-    const validPadIndex = pads.findIndex((p) => p.inkName === targetColor.name);
-    return {
-      mode,
-      targetLabel: `${targetColor.name} INK`,
-      targetColorHex: targetColor.hex,
-      validPadIndex,
-      pads,
-    };
+  const computeRule = (
+    m: CircuitRuleMode,
+    targetColorIdx: number,
+  ): { label: string; colorHex: string; validPadIndex: number } => {
+    if (m === 'HIGHEST') {
+      let bestIdx = 0;
+      for (let i = 1; i < 4; i++) {
+        if (pads[i].value > pads[bestIdx].value) bestIdx = i;
+      }
+      return { label: 'HIGHEST VALUE', colorHex: '#38BDF8', validPadIndex: bestIdx };
+    }
+    if (m === 'LOWEST') {
+      let minIdx = 0;
+      for (let i = 1; i < 4; i++) {
+        if (pads[i].value < pads[minIdx].value) minIdx = i;
+      }
+      return { label: 'LOWEST VALUE', colorHex: '#A78BFA', validPadIndex: minIdx };
+    }
+    if (m === 'INK') {
+      const tc = CIRCUIT_COLORS[targetColorIdx];
+      return {
+        label: `INK COLOR: ${tc.name}`,
+        colorHex: tc.hex,
+        validPadIndex: pads.findIndex((p) => p.inkName === tc.name),
+      };
+    }
+    if (m === 'WORD') {
+      const tc = CIRCUIT_COLORS[targetColorIdx];
+      return {
+        label: `WORD TEXT: ${tc.name}`,
+        colorHex: '#EAB308',
+        validPadIndex: pads.findIndex((p) => p.word === tc.name),
+      };
+    }
+    return { label: 'FREEZE — DO NOT TAP!', colorHex: '#EF4444', validPadIndex: -1 };
+  };
+
+  const tcIdx = Math.floor(rng() * 4);
+  const primary = computeRule(mode, tcIdx);
+
+  // Mid-round inversion (~38% of non-FREEZE ticks after tick 1) to punish autopilot!
+  let flipAtFraction: number | null = null;
+  let flippedMode: CircuitRuleMode | undefined;
+  let flippedTargetLabel: string | undefined;
+  let flippedTargetColorHex: string | undefined;
+  let flippedValidPadIndex: number | undefined;
+
+  if (tickIndex >= 2 && mode !== 'FREEZE' && rng() < 0.38) {
+    flipAtFraction = 0.44;
+    if (mode === 'HIGHEST') flippedMode = 'LOWEST';
+    else if (mode === 'LOWEST') flippedMode = 'HIGHEST';
+    else if (mode === 'INK') flippedMode = 'WORD';
+    else if (mode === 'WORD') flippedMode = 'INK';
+    if (flippedMode) {
+      const inv = computeRule(flippedMode, tcIdx);
+      flippedTargetLabel = inv.label;
+      flippedTargetColorHex = inv.colorHex;
+      flippedValidPadIndex = inv.validPadIndex;
+    }
   }
 
   return {
-    mode: 'FREEZE',
-    targetLabel: 'FREEZE — DO NOT MOVE',
-    targetColorHex: '#EF4444',
-    validPadIndex: -1,
+    mode,
+    targetLabel: primary.label,
+    targetColorHex: primary.colorHex,
+    validPadIndex: primary.validPadIndex,
+    durationMs,
+    flipAtFraction,
+    flippedMode,
+    flippedTargetLabel,
+    flippedTargetColorHex,
+    flippedValidPadIndex,
     pads,
   };
 }
@@ -161,22 +217,47 @@ export function generateCircuitTick(seed: number, tickIndex: number): CircuitTic
 export function scoreCircuitTick(
   spec: CircuitTickSpec,
   padIndex: number,
-  movedDuringFreeze: boolean,
-): { delta: number; ruling: string } {
-  if (spec.mode === 'FREEZE') {
-    if (movedDuringFreeze) return { delta: -15, ruling: 'BREACH' };
-    return { delta: 25, ruling: 'HELD' };
+  tappedDuringFreeze: boolean,
+  reactionMs = 1500,
+  streak = 0,
+  isFlipped = false,
+): { delta: number; ruling: string; nextStreak: number } {
+  const mode = isFlipped && spec.flippedMode ? spec.flippedMode : spec.mode;
+  const validIdx =
+    isFlipped && spec.flippedValidPadIndex !== undefined
+      ? spec.flippedValidPadIndex
+      : spec.validPadIndex;
+
+  if (mode === 'FREEZE') {
+    if (tappedDuringFreeze || padIndex !== -1) {
+      return { delta: -25, ruling: 'BREACH', nextStreak: 0 };
+    }
+    const streakBonus = Math.min(20, streak * 5);
+    return { delta: 25 + streakBonus, ruling: 'HELD', nextStreak: streak + 1 };
   }
-  if (padIndex === spec.validPadIndex) {
-    return { delta: 25, ruling: 'LOCKED' };
+
+  if (padIndex === -1) {
+    return { delta: -15, ruling: 'TIMEOUT', nextStreak: 0 };
   }
-  return { delta: -15, ruling: 'WRONG' };
+  if (padIndex === validIdx) {
+    const speedRatio = Math.max(0, Math.min(1, 1 - reactionMs / Math.max(1, spec.durationMs)));
+    const speedBonus = Math.round(speedRatio * 20); // +0..+20 speed bonus!
+    const streakBonus = Math.min(20, streak * 5); // +0..+20 streak bonus!
+    return { delta: 25 + speedBonus + streakBonus, ruling: 'LOCKED', nextStreak: streak + 1 };
+  }
+  return { delta: -20, ruling: 'WRONG', nextStreak: 0 };
 }
 
 // ============================================================
 // [02] BOTTLE CHIME RULES
 // ============================================================
 export const CHIME_FREQUENCIES = [330.0, 415.3, 493.88, 587.33, 698.46, 830.61] as const;
+
+export const BOTTLE_COLORS = [
+  { name: 'Cyan', hex: '#38BDF8', num: 0x38bdf8 },
+  { name: 'Amber', hex: '#EAB308', num: 0xeab308 },
+  { name: 'Emerald', hex: '#4ADE80', num: 0x4ade80 },
+] as const;
 
 export interface BottleWaveSpec {
   targetHz: number;
@@ -222,8 +303,9 @@ export function generateEbbCue(seed: number, cueIndex: number, elapsedMs: number
   const arrowDir = dirs[0];
   // 70% conflict so reading the cue genuinely matters
   const driftDir = rng() < 0.7 ? dirs[1] : dirs[0];
-  const progress = Math.max(0, Math.min(1, elapsedMs / 28000));
-  const intervalMs = Math.round(3000 - progress * 1600); // 3.0s -> 1.4s
+  // Smooth escalation across the full 60s round (3.8s -> 1.8s)
+  const progress = Math.max(0, Math.min(1, elapsedMs / 56000));
+  const intervalMs = Math.round(3800 - progress * 2000);
 
   return {
     mode,
@@ -256,64 +338,105 @@ export function laneFromPosition(pos: Vec2XZ, threshold = 1.6): Direction | null
 }
 
 // ============================================================
-// [04] TRAPDOOR MEMORY RULES
+// [04] TRAPDOOR MEMORY RULES (4 random reveal flashes, NO swaps)
 // ============================================================
 export const TRAPDOOR_ICONS: readonly TrapdoorIcon[] = ['star', 'gear', 'padlock', 'gem', 'skull'];
 
 export interface TrapdoorWaveSpec {
   targetIcon: TrapdoorIcon;
-  initialIcons: TrapdoorIcon[]; // length 16 (4x4 row-major)
-  swaps: [number, number][]; // pairs of slot indices swapped during hide/swap phase
-  finalIcons: TrapdoorIcon[];
+  icons: TrapdoorIcon[]; // fixed 16-slot 4x4 grid, reshuffled every wave!
+  flashCount: number; // escalates 3 -> 4 -> 5 -> 6 -> 7 -> 8 across rounds!
+  revealBatches: number[][]; // 4 sequential flashes of `flashCount` random squares
   safeSlots: number[];
 }
 
-export function generateTrapdoorWave(seed: number, waveIndex: number): TrapdoorWaveSpec {
-  const rng = mulberry32(deriveSeed(seed, 'tm', waveIndex));
+export function generateTrapdoorWave(
+  seed: number,
+  waveIndex: number,
+  prevIcons?: readonly TrapdoorIcon[],
+): TrapdoorWaveSpec {
   const targetPool: TrapdoorIcon[] = ['star', 'gear', 'padlock', 'gem'];
-  const targetIcon = targetPool[Math.floor(rng() * targetPool.length)];
-  const others = targetPool.filter((i) => i !== targetIcon);
+  const flashCount = Math.min(8, 3 + waveIndex);
 
-  // Guaranteed 4 target tiles, 3 skulls, 9 decoys
-  const deck: TrapdoorIcon[] = [
-    targetIcon,
-    targetIcon,
-    targetIcon,
-    targetIcon,
-    'skull',
-    'skull',
-    'skull',
-  ];
-  for (let i = 0; i < 9; i++) {
-    deck.push(others[i % others.length]);
-  }
-  const initialIcons = shuffleDeterministic(deck, rng);
+  let icons: TrapdoorIcon[] = [];
+  let targetIcon: TrapdoorIcon = 'star';
+  let rng = mulberry32(deriveSeed(seed, 'tm', waveIndex, 0));
 
-  // 3..5 visible kinetic swaps per wave
-  const swapCount = 3 + Math.min(2, waveIndex);
-  const swaps: [number, number][] = [];
-  const finalIcons = [...initialIcons];
+  // Guarantee the layout & target positions move every single round!
+  for (let attempt = 0; attempt < 8; attempt++) {
+    rng = mulberry32(deriveSeed(seed, 'tm', waveIndex, attempt));
+    targetIcon = targetPool[Math.floor(rng() * targetPool.length)];
+    const others = targetPool.filter((i) => i !== targetIcon);
 
-  for (let s = 0; s < swapCount; s++) {
-    const a = Math.floor(rng() * 16);
-    let b = Math.floor(rng() * 16);
-    if (b === a) b = (a + 1) % 16;
-    swaps.push([a, b]);
-    const tmp = finalIcons[a];
-    finalIcons[a] = finalIcons[b];
-    finalIcons[b] = tmp;
+    const deck: TrapdoorIcon[] = [
+      targetIcon,
+      targetIcon,
+      targetIcon,
+      targetIcon,
+      'skull',
+      'skull',
+      'skull',
+    ];
+    for (let i = 0; i < 9; i++) {
+      deck.push(others[i % others.length]);
+    }
+    icons = shuffleDeterministic(deck, rng);
+
+    if (!prevIcons || prevIcons.length !== 16) break;
+    // Count how many slots stayed identical (or kept the target icon)
+    let sameTargetPos = 0;
+    let totalSame = 0;
+    for (let i = 0; i < 16; i++) {
+      if (icons[i] === prevIcons[i]) totalSame++;
+      if (icons[i] === targetIcon && prevIcons[i] === targetIcon) sameTargetPos++;
+    }
+    if (sameTargetPos <= 1 && totalSame <= 6) break;
   }
 
   const safeSlots: number[] = [];
   for (let i = 0; i < 16; i++) {
-    if (finalIcons[i] === targetIcon) safeSlots.push(i);
+    if (icons[i] === targetIcon) safeSlots.push(i);
+  }
+
+  // Build 4 sequential reveal flashes, each flashing `flashCount` random unique tiles
+  // (round 1 = 3, round 2 = 4, round 3 = 5, round 4 = 6, round 5 = 7, round 6 = 8).
+  const revealBatches: number[][] = [];
+  let cursor = 0;
+  const cycleOrder = shuffleDeterministic(
+    Array.from({ length: 16 }, (_, i) => i),
+    rng,
+  );
+  for (let b = 0; b < 4; b++) {
+    const batch: number[] = [];
+    for (let k = 0; k < flashCount; k++) {
+      batch.push(cycleOrder[(cursor + k) % 16]);
+    }
+    cursor = (cursor + Math.max(2, flashCount - 1)) % 16;
+    revealBatches.push(batch);
+  }
+
+  // Guarantee at least 2 safe target tiles appear across the 4 flashes so play is always fair!
+  const flat = new Set(revealBatches.flat());
+  let revealedTargets = safeSlots.filter((s) => flat.has(s)).length;
+  for (const s of safeSlots) {
+    if (revealedTargets >= 2) break;
+    if (!flat.has(s)) {
+      const batch = revealBatches[revealedTargets % 4];
+      const replaceIdx = batch.findIndex((id) => icons[id] !== targetIcon);
+      if (replaceIdx !== -1) {
+        flat.delete(batch[replaceIdx]);
+        batch[replaceIdx] = s;
+        flat.add(s);
+        revealedTargets++;
+      }
+    }
   }
 
   return {
     targetIcon,
-    initialIcons,
-    swaps,
-    finalIcons,
+    icons,
+    flashCount,
+    revealBatches,
     safeSlots,
   };
 }

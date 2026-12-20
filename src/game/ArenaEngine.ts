@@ -13,6 +13,7 @@ import {
   BASE_MOVE_SPEED,
   BOMB_SPEED_MULTIPLIER,
   BOMB_TAG_COOLDOWN_MS,
+  BOTTLE_COLORS,
   canTransferBomb,
   clampToArena,
   directionVector,
@@ -25,7 +26,6 @@ import {
   resolveCircleAabb,
   resolveRunnerSeparation,
   RUNNER_RADIUS,
-  scoreBottleMatch,
   scoreCircuitTick,
   seededInitialCarrier,
   type Aabb,
@@ -44,13 +44,12 @@ import {
   createHelipadTexture,
   createMagmaTexture,
   createSubstationFloorTexture,
-  drawBottlePadCanvas,
   drawCircuitPadCanvas,
   drawLaneSignTexture,
   drawTrapdoorIconCanvas,
 } from './textures';
 import {
-  ROUND_DURATION_MS,
+  GAME_SPEC_MAP,
   SEAT_TINTS,
   type ArenaHudSnapshot,
   type Direction,
@@ -77,6 +76,7 @@ interface SimRunner {
   lockTimeMs: number | null;
   submittedAtMs: number;
   dropped: boolean;
+  eliminated: boolean;
   movedSinceTick: boolean;
   lastTickX: number;
   lastTickZ: number;
@@ -185,11 +185,21 @@ export class ArenaEngine {
   private lastCountdownBeepSec = -1;
 
   // Per-game runtime state
-  // [01] Circuit Breaker
+  // [01] Circuit Breaker (fast-paced reverse-rule tapping gauntlet)
   private cbTickIdx = 0;
   private cbTickElapsedMs = 0;
-  private cbTickDurationMs = 3500;
+  private cbTickDurationMs = 3200;
   private cbSpec: CircuitTickSpec | null = null;
+  private cbFlipped = false;
+  private cbHumanChoice: number | null = null;
+  private cbHumanResult: 'pending' | 'ok' | 'bad' | 'held' | 'breach' = 'pending';
+  private cbHumanStreak = 0;
+  private cbLastReactionMs: number | null = null;
+  private cbBotTapTimers: number[] = [];
+  private cbBotDone: boolean[] = [];
+  private cbBotStreaks: number[] = [0, 0, 0, 0];
+  private cbFlipFlashMs = 0;
+  private cbBreachFlashMs = 0;
   private cbPadCoords = [
     { x: -2.4, z: -2.2 },
     { x: 2.4, z: -2.2 },
@@ -202,27 +212,30 @@ export class ArenaEngine {
     mesh: THREE.Mesh;
   }[] = [];
 
-  // [02] Bottle Chime
+  // [02] Bottle Chime (3-round covered colored bottle picker, no confirm needed!)
   private bcWaveIdx = 0;
+  private bcTotalRounds = 3;
   private bcWaveElapsedMs = 0;
-  private bcWaveDurationMs = 7500;
   private bcSpec: BottleWaveSpec | null = null;
   private bcBottles: BottleRig[] = [];
   private bcStrikerPivot: THREE.Group | null = null;
   private bcRefRingMat: THREE.MeshStandardMaterial | null = null;
-  private bcCueStep = -1; // -1 none, 0 ref, 1 b0, 2 b1, 3 b2, 4 sprint
-  private bcPadCoords = [
-    { x: -2.8, z: 2.2 },
-    { x: 0, z: 2.2 },
-    { x: 2.8, z: 2.2 },
-  ];
-  private bcPadCanvases: {
-    ctx: CanvasRenderingContext2D;
-    tex: THREE.CanvasTexture;
-  }[] = [];
-  private bcSprintStartMs = 0;
+  private bcPhase: 'playing_bottles' | 'covering' | 'playing_target' | 'selecting' | 'reveal' =
+    'playing_bottles';
+  private bcBottleStep = -1; // -1 none, 0, 1, 2
+  private bcSelectedBottle: number | null = null; // null = empty initially; current bottle IS your choice!
+  private bcHumanPickTimeMs = Infinity;
+  private bcWinnerIdx: number | null = null;
+  private bcBotPickTimers: number[] = [];
+  private bcBotChoices: (number | null)[] = [];
+  private bcBotPicked: boolean[] = [false, false, false, false];
+  private bcSelectStartMs = 0;
+  private bcSelectWindowMs = 8000;
+  private bcRevealStartMs = 0;
+  private bcTargetPlayed = false;
+  private bcCoversY = 3.8;
 
-  // [03] Ebb & Flow
+  // [03] Ebb & Flow (60s elimination)
   private efCueIdx = 0;
   private efCueElapsedMs = 0;
   private efSpec: EbbCueSpec | null = null;
@@ -235,19 +248,22 @@ export class ArenaEngine {
     WEST: null,
   };
 
-  // [04] Trapdoor Memory
+  // [04] Trapdoor Memory (reshuffled each round, 3->4->5->6->7->8 per flash, 4 flashes, elimination)
   private tmWaveIdx = 0;
   private tmWaveElapsedMs = 0;
-  private tmWaveDurationMs = 10000;
+  private tmWaveDurationMs = 14400;
+  private tmBeatMs = 1600;
   private tmSpec: TrapdoorWaveSpec | null = null;
-  private tmPhase: 'reveal' | 'hide' | 'swap' | 'sprint' | 'drop' = 'reveal';
+  private tmPrevIcons: TrapdoorWaveSpec['icons'] | undefined = undefined;
+  private tmPhase: 'reveal' | 'sprint' | 'drop' = 'reveal';
+  private tmRevealBeat = -1; // 0..3
+  private tmRevealShown = false;
   private tmSlots: {
     pivot: THREE.Group;
     baseX: number;
     baseZ: number;
     x: number;
     z: number;
-    currentIconIdx: number;
     icon: string;
     ctx: CanvasRenderingContext2D;
     tex: THREE.CanvasTexture;
@@ -255,12 +271,12 @@ export class ArenaEngine {
     targetHinge: number;
   }[] = [];
   private tmDroppedSounded = false;
-  private tmSwapProgressIdx = -1;
 
-  // [05] Hot Potato
+  // [05] Hot Potato (elimination)
   private hpBombRig: BombRig | null = null;
   private hpCarrierIdx = 0;
   private hpFuseNum = 0;
+  private hpFuseDurationMs = 15000;
   private hpFuseRemainingMs = 15000;
   private hpTagCooldownMs = 0;
   private hpLastBeepStep = -1;
@@ -435,6 +451,30 @@ export class ArenaEngine {
     this.keys.add(key);
 
     if (this.mode === 'playing') {
+      if (this.activeGameId === 'bottle_chime' && this.bcPhase === 'selecting') {
+        if (key === ' ' || key === 'arrowright') {
+          this.cycleBottleSelection();
+          return;
+        }
+      }
+      if (this.activeGameId === 'circuit_breaker') {
+        if (key === '1' || key === 'q') {
+          this.tapCircuitPad(0);
+          return;
+        }
+        if (key === '2' || key === 'w') {
+          this.tapCircuitPad(1);
+          return;
+        }
+        if (key === '3' || key === 'a') {
+          this.tapCircuitPad(2);
+          return;
+        }
+        if (key === '4' || key === 's') {
+          this.tapCircuitPad(3);
+          return;
+        }
+      }
       if (key === ' ') {
         this.pendingLockAction = true;
       } else if (key === '1') {
@@ -465,17 +505,102 @@ export class ArenaEngine {
     }
   };
 
+  private getRoundDurationMs(): number {
+    return GAME_SPEC_MAP[this.activeGameId].roundDurationMs;
+  }
+
+  private getActiveRunners(): SimRunner[] {
+    return this.runners.filter((r) => !r.eliminated);
+  }
+
   public setVirtualMove(dx: number, dz: number): void {
     this.virtualMove.x = Math.max(-1, Math.min(1, dx));
     this.virtualMove.z = Math.max(-1, Math.min(1, dz));
   }
 
   public triggerActionLock(): void {
-    if (this.mode === 'playing') this.pendingLockAction = true;
+    if (this.mode === 'playing') {
+      if (this.activeGameId === 'bottle_chime' && this.bcPhase === 'selecting') {
+        this.cycleBottleSelection();
+        return;
+      }
+      this.pendingLockAction = true;
+    }
   }
 
   public triggerQuickPad(index: number): void {
     if (this.mode === 'playing') this.pendingQuickPad = index;
+  }
+
+  public tapCircuitPad(padIndex: number): void {
+    if (this.mode !== 'playing' || this.activeGameId !== 'circuit_breaker' || !this.cbSpec) return;
+    if (this.cbHumanResult !== 'pending') return;
+    const human = this.runners.find((r) => r.participant.isHuman);
+    if (!human) return;
+
+    const reactionMs = Math.max(40, Math.round(this.cbTickElapsedMs));
+    const activeMode = this.cbFlipped && this.cbSpec.flippedMode ? this.cbSpec.flippedMode : this.cbSpec.mode;
+    const res = scoreCircuitTick(
+      this.cbSpec,
+      padIndex,
+      activeMode === 'FREEZE',
+      reactionMs,
+      this.cbHumanStreak,
+      this.cbFlipped,
+    );
+
+    this.cbHumanChoice = padIndex;
+    this.cbLastReactionMs = reactionMs;
+    this.cbHumanStreak = res.nextStreak;
+    human.roundRaw += res.delta;
+    human.statusTag = res.delta > 0 ? `${res.ruling} +${res.delta}` : `${res.ruling} ${res.delta}`;
+    human.rulingSummary = human.statusTag;
+    human.submittedAtMs = Math.round(this.elapsedMs);
+
+    const coord = this.cbPadCoords[padIndex];
+    if (res.delta > 0) {
+      this.cbHumanResult = 'ok';
+      this.sound.playStreakChime(this.cbHumanStreak);
+      this.triggerBanner(
+        this.cbHumanStreak >= 2
+          ? `LOCKED +${res.delta} · x${this.cbHumanStreak} STREAK!`
+          : `LOCKED +${res.delta} (${reactionMs}ms)`,
+        'ok',
+      );
+      this.spawnBurst(coord.x, 0.35, coord.z, 0x4ade80, 14, 3.8);
+      this.refreshCircuitPads('ok', padIndex);
+    } else {
+      this.cbHumanResult = activeMode === 'FREEZE' ? 'breach' : 'bad';
+      this.cbBreachFlashMs = 450;
+      this.hitstopMs = 40;
+      this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.72);
+      this.sound.playBuzzer();
+      this.triggerBanner(
+        activeMode === 'FREEZE' ? `FREEZE BREACH ${res.delta}!` : `WRONG TAP ${res.delta}!`,
+        'bad',
+      );
+      this.spawnBurst(coord.x, 0.35, coord.z, 0xef4444, 18, 4.4);
+      this.refreshCircuitPads('bad', padIndex);
+    }
+    this.emitHudSnapshot();
+  }
+
+  public cycleBottleSelection(): void {
+    if (this.mode !== 'playing' || this.activeGameId !== 'bottle_chime') return;
+    if (this.bcPhase !== 'selecting' || this.bcWinnerIdx !== null) return;
+    this.bcSelectedBottle = this.bcSelectedBottle === null ? 0 : (this.bcSelectedBottle + 1) % 3;
+    this.bcHumanPickTimeMs = Math.max(0, this.bcWaveElapsedMs - this.bcSelectStartMs);
+    const human = this.runners.find((r) => r.participant.isHuman);
+    if (human) {
+      human.statusTag = `${BOTTLE_COLORS[this.bcSelectedBottle].name.toUpperCase()}`;
+    }
+    this.sound.playTick(false);
+    this.emitHudSnapshot();
+  }
+
+  public confirmBottleSelection(): void {
+    // No manual confirm needed anymore — the bottle on your box IS your choice!
+    this.cycleBottleSelection();
   }
 
   public setMode(mode: 'preview' | 'playing' | 'paused' | 'frozen'): void {
@@ -533,8 +658,11 @@ export class ArenaEngine {
     this.mode = 'playing';
     const w = this.renderer.domElement.clientWidth || 1440;
     const h = this.renderer.domElement.clientHeight || 900;
-    this.camera.position.set(0, this.computeCameraHeight(w, h), 0);
-    this.camera.lookAt(0, 0, 0);
+    const isCb = gameId === 'circuit_breaker';
+    const baseH = this.computeCameraHeight(w, h) + (isCb ? 3.2 : 0);
+    const zShift = isCb ? 1.55 : 0;
+    this.camera.position.set(0, baseH, zShift);
+    this.camera.lookAt(0, 0, zShift);
     this.sound.playRoundBell();
     this.emitHudSnapshot();
     this.syncRunnerMeshes(0.016);
@@ -578,7 +706,6 @@ export class ArenaEngine {
     this.runners = [];
     this.cbPadCanvases = [];
     this.bcBottles = [];
-    this.bcPadCanvases = [];
     this.bcStrikerPivot = null;
     this.bcRefRingMat = null;
     this.efSwarmMesh = null;
@@ -628,6 +755,7 @@ export class ArenaEngine {
         lockTimeMs: null,
         submittedAtMs: 0,
         dropped: false,
+        eliminated: false,
         movedSinceTick: false,
         lastTickX: sx,
         lastTickZ: sz,
@@ -766,16 +894,36 @@ export class ArenaEngine {
 
     this.cbTickIdx = 0;
     this.cbTickElapsedMs = 0;
-    this.cbSpec = generateCircuitTick(seed, 0);
+    this.cbFlipped = false;
+    this.cbHumanChoice = null;
+    this.cbHumanResult = 'pending';
+    this.cbHumanStreak = 0;
+    this.cbLastReactionMs = null;
+    this.cbBotStreaks = [0, 0, 0, 0];
+    this.cbFlipFlashMs = 0;
+    this.cbBreachFlashMs = 0;
+    this.cbSpec = generateCircuitTick(seed, 0, 0);
+    this.cbTickDurationMs = this.cbSpec.durationMs;
+    this.initCircuitBotTimers();
     this.refreshCircuitPads('none');
+  }
+
+  private initCircuitBotTimers(): void {
+    this.cbBotDone = this.runners.map((r) => r.participant.isHuman);
+    this.cbBotTapTimers = this.runners.map((r) => {
+      if (r.participant.isHuman) return Infinity;
+      const rng = mulberry32(deriveSeed(this.roundSeed, 'cb-bt', this.cbTickIdx, r.seatIndex));
+      return 650 + (1 - r.participant.skillRating * 0.5) * 900 + rng() * 550;
+    });
   }
 
   private refreshCircuitPads(highlight: 'none' | 'active' | 'ok' | 'bad', flashIdx = -1): void {
     if (!this.cbSpec) return;
+    const mode = this.cbFlipped && this.cbSpec.flippedMode ? this.cbSpec.flippedMode : this.cbSpec.mode;
     this.cbPadCanvases.forEach((pad, idx) => {
       const p = this.cbSpec!.pads[idx];
-      const h = flashIdx === idx ? highlight : this.cbSpec!.mode === 'FREEZE' && highlight !== 'none' ? highlight : 'none';
-      drawCircuitPadCanvas(pad.ctx, this.cbSpec!.mode, p.value, p.word, p.inkHex, h);
+      const h = flashIdx === idx ? highlight : mode === 'FREEZE' && highlight !== 'none' ? highlight : 'none';
+      drawCircuitPadCanvas(pad.ctx, mode, p.value, p.word, p.inkHex, h);
       pad.tex.needsUpdate = true;
     });
   }
@@ -835,54 +983,58 @@ export class ArenaEngine {
     refRing.position.set(0, 1.8, -3.35);
     this.arenaGroup.add(refRing);
 
-    // 3 Glass bottles with spotlights
+    // 3 Vividly colored glass bottles with opaque matte steel covers
     const bottleX = [-2.8, 0, 2.8];
-    const bottleAccent = ['#38BDF8', '#EAB308', '#4ADE80'];
     this.bcWaveIdx = 0;
     this.bcWaveElapsedMs = 0;
-    this.bcCueStep = -1;
+    this.bcPhase = 'playing_bottles';
+    this.bcBottleStep = -1;
+    this.bcSelectedBottle = null;
+    this.bcHumanPickTimeMs = Infinity;
+    this.bcWinnerIdx = null;
+    this.bcBotPicked = [false, false, false, false];
+    this.bcTargetPlayed = false;
+    this.bcCoversY = 3.8;
     this.bcSpec = generateBottleWave(seed, 0);
 
     bottleX.forEach((bx, idx) => {
       const hz = this.bcSpec!.bottlesHz[idx];
       const norm = (hz - 330) / (830.61 - 330);
-      const rig = createBottleRig(Math.max(0, Math.min(1, norm)), bottleAccent[idx], this.isSoftwareGl);
-      rig.group.position.set(bx, 0.45, -2.3);
+      const rig = createBottleRig(
+        Math.max(0, Math.min(1, norm)),
+        BOTTLE_COLORS[idx].hex,
+        this.isSoftwareGl,
+      );
+      rig.group.position.set(bx, 0.45, -2.1);
       this.arenaGroup.add(rig.group);
       this.bcBottles.push(rig);
 
       if (!this.isSoftwareGl) {
         const spot = new THREE.SpotLight(0xfff4d6, 12, 14, Math.PI / 7, 0.6, 1.5);
-        spot.position.set(bx, 6.2, -1.2);
-        spot.target.position.set(bx, 0.6, -2.3);
+        spot.position.set(bx, 6.2, -1.0);
+        spot.target.position.set(bx, 0.6, -2.1);
         this.scene.add(spot.target);
         this.scene.add(spot);
         this.stageSpotLights.push(spot);
       }
 
-      // Matching floor pad on south deck (1, 2, 3)
-      const canvas = document.createElement('canvas');
-      canvas.width = 256;
-      canvas.height = 256;
-      const ctx = canvas.getContext('2d')!;
-      drawBottlePadCanvas(ctx, String(idx + 1), bottleAccent[idx], 'none');
-      const tex = new THREE.CanvasTexture(canvas);
-      tex.colorSpace = THREE.SRGBColorSpace;
-      tex.anisotropy = 4;
-
-      const pad = new THREE.Mesh(
-        new THREE.PlaneGeometry(2.2, 2.0),
-        new THREE.MeshBasicMaterial({ map: tex }),
+      // Colored floor accent ring beneath each bottle pedestal
+      const halo = new THREE.Mesh(
+        new THREE.RingGeometry(0.56, 0.72, 28),
+        new THREE.MeshBasicMaterial({
+          color: BOTTLE_COLORS[idx].num,
+          transparent: true,
+          opacity: 0.75,
+        }),
       );
-      pad.rotation.x = -Math.PI / 2;
-      pad.position.set(this.bcPadCoords[idx].x, 0.03, this.bcPadCoords[idx].z);
-      this.arenaGroup.add(pad);
-      this.bcPadCanvases.push({ ctx, tex });
+      halo.rotation.x = -Math.PI / 2;
+      halo.position.set(bx, 0.46, -2.1);
+      this.arenaGroup.add(halo);
     });
 
     // Swinging cylinder striker arm anchored on north rail
     const pivot = new THREE.Group();
-    pivot.position.set(0, 1.9, -1.1);
+    pivot.position.set(0, 1.9, -0.9);
     const arm = new THREE.Mesh(
       new THREE.CylinderGeometry(0.06, 0.06, 1.4, 12),
       new THREE.MeshStandardMaterial({ color: 0xe5e7eb, roughness: 0.25, metalness: 0.9 }),
@@ -899,26 +1051,28 @@ export class ArenaEngine {
     this.arenaGroup.add(pivot);
     this.bcStrikerPivot = pivot;
 
-    // Position runners along center corridor ready to sprint south
+    // Position runners cleanly in listening arc in front of the stage
     this.runners.forEach((r, i) => {
-      r.x = -2.1 + i * 1.4;
-      r.z = 0.05;
+      r.x = -2.2 + i * 1.45;
+      r.z = 1.05;
+      r.facing = Math.PI;
+      r.statusTag = 'LISTEN';
     });
   }
 
   private refreshBottleVisualsForWave(): void {
     if (!this.bcSpec) return;
-    const accents = ['#38BDF8', '#EAB308', '#4ADE80'];
     this.bcBottles.forEach((b, i) => {
       const hz = this.bcSpec!.bottlesHz[i];
       const norm = Math.max(0, Math.min(1, (hz - 330) / (830.61 - 330)));
-      const h = 0.22 + (1 - norm) * 0.62;
+      const h = 0.28 + (1 - norm) * 0.62;
       b.liquidMesh.scale.y = h / 0.55;
-      b.liquidMesh.position.y = 0.24 + (1 - norm) * 0.22;
-      b.neckRingMat.emissiveIntensity = 0.18;
-      drawBottlePadCanvas(this.bcPadCanvases[i].ctx, String(i + 1), accents[i], 'none');
-      this.bcPadCanvases[i].tex.needsUpdate = true;
+      b.liquidMesh.position.y = h * 0.5 + 0.04;
+      b.neckRingMat.emissiveIntensity = 0.45;
+      b.coverMesh.position.y = 3.8;
+      b.coverMesh.visible = false;
     });
+    this.bcCoversY = 3.8;
   }
 
   // =========================================================================
@@ -1070,12 +1224,13 @@ export class ArenaEngine {
     makeCat(1.4, 8.6, 4.9, 0);
     this.addArenaPerimeter(this.arenaHalfW, this.arenaHalfH, 0x2a2626, 0xfb923c);
 
-    // 4x4 grid of 16 recessed hinging tile hatches
+    // 4x4 grid of 16 recessed hinging tile hatches (no shuffling; 4 random reveal flashes)
     this.tmWaveIdx = 0;
     this.tmWaveElapsedMs = 0;
     this.tmPhase = 'reveal';
+    this.tmRevealBeat = -1;
+    this.tmRevealShown = false;
     this.tmDroppedSounded = false;
-    this.tmSwapProgressIdx = -1;
     this.tmSpec = generateTrapdoorWave(seed, 0);
 
     const tilePitch = 1.9;
@@ -1092,7 +1247,8 @@ export class ArenaEngine {
       canvas.width = 256;
       canvas.height = 256;
       const ctx = canvas.getContext('2d')!;
-      drawTrapdoorIconCanvas(ctx, this.tmSpec.initialIcons[idx]);
+      // Start all hatches shuttered until each random flash reveals 3 squares
+      drawTrapdoorIconCanvas(ctx, 'hidden');
       const tex = new THREE.CanvasTexture(canvas);
       tex.colorSpace = THREE.SRGBColorSpace;
       tex.anisotropy = 4;
@@ -1125,8 +1281,7 @@ export class ArenaEngine {
         baseZ: bz,
         x: bx,
         z: bz,
-        currentIconIdx: idx,
-        icon: this.tmSpec.initialIcons[idx],
+        icon: this.tmSpec.icons[idx],
         ctx,
         tex,
         hingeAngle: 0,
@@ -1140,6 +1295,14 @@ export class ArenaEngine {
       r.z = -0.95 + Math.floor(i / 2) * 1.9;
       r.y = 0;
       r.dropped = false;
+      r.eliminated = false;
+    });
+
+    this.tmPrevIcons = [...this.tmSpec.icons];
+    this.runners.forEach((r) => {
+      if (!r.eliminated) {
+        r.statusTag = 'WATCH';
+      }
     });
   }
 
@@ -1147,39 +1310,29 @@ export class ArenaEngine {
     this.tmWaveIdx = waveIdx;
     this.tmWaveElapsedMs = 0;
     this.tmPhase = 'reveal';
+    this.tmRevealBeat = -1;
+    this.tmRevealShown = false;
     this.tmDroppedSounded = false;
-    this.tmSwapProgressIdx = -1;
-    this.tmSpec = generateTrapdoorWave(this.roundSeed, waveIdx);
-
-    const tilePitch = 1.9;
-    const startX = -1.5 * tilePitch;
-    const startZ = -1.5 * tilePitch;
+    // Escalate tempo slightly each round as flash count climbs 3 -> 4 -> 5 -> 6 -> 7 -> 8
+    this.tmBeatMs = Math.max(1150, 1600 - waveIdx * 80);
+    this.tmWaveDurationMs = this.tmBeatMs * 4 + 5000 + 2200;
+    this.tmSpec = generateTrapdoorWave(this.roundSeed, waveIdx, this.tmPrevIcons);
+    this.tmPrevIcons = [...this.tmSpec.icons];
 
     this.tmSlots.forEach((slot, idx) => {
-      const row = Math.floor(idx / 4);
-      const col = idx % 4;
-      slot.baseX = startX + col * tilePitch;
-      slot.baseZ = startZ + row * tilePitch;
-      slot.x = slot.baseX;
-      slot.z = slot.baseZ;
       slot.hingeAngle = 0;
       slot.targetHinge = 0;
-      slot.pivot.position.set(slot.x - 0.85, 0, slot.z);
+      slot.pivot.position.set(slot.baseX - 0.85, 0, slot.baseZ);
       slot.pivot.rotation.z = 0;
-      slot.icon = this.tmSpec!.initialIcons[idx];
-      drawTrapdoorIconCanvas(slot.ctx, this.tmSpec!.initialIcons[idx]);
+      slot.icon = this.tmSpec!.icons[idx];
+      drawTrapdoorIconCanvas(slot.ctx, 'hidden');
       slot.tex.needsUpdate = true;
     });
 
-    this.runners.forEach((r, i) => {
-      if (r.dropped) {
-        r.dropped = false;
-        r.y = 0;
-        r.vy = 0;
-        r.x = -0.95 + (i % 2) * 1.9;
-        r.z = -0.95 + Math.floor(i / 2) * 1.9;
+    this.runners.forEach((r) => {
+      if (!r.eliminated) {
+        r.statusTag = 'WATCH';
       }
-      r.statusTag = 'WATCH';
     });
   }
 
@@ -1262,6 +1415,7 @@ export class ArenaEngine {
 
     this.hpBombRig = createBombRig();
     this.hpFuseNum = 0;
+    this.hpFuseDurationMs = 15000;
     this.hpFuseRemainingMs = 15000;
     this.hpTagCooldownMs = 600;
     this.hpLastBeepStep = -1;
@@ -1420,20 +1574,23 @@ export class ArenaEngine {
   }
 
   private updateCameraShake(dt: number): void {
-    const baseH = this.computeCameraHeight(
-      this.renderer.domElement.clientWidth || 1440,
-      this.renderer.domElement.clientHeight || 900,
-    );
+    const isCb = this.activeGameId === 'circuit_breaker';
+    const baseH =
+      this.computeCameraHeight(
+        this.renderer.domElement.clientWidth || 1440,
+        this.renderer.domElement.clientHeight || 900,
+      ) + (isCb ? 3.2 : 0);
+    const zShift = isCb ? 1.55 : 0;
     if (this.shakeTrauma > 0.001) {
       const mag = this.shakeTrauma * this.shakeTrauma * 0.55;
       const ox = Math.sin(this.elapsedMs * 0.09) * mag;
       const oz = Math.cos(this.elapsedMs * 0.11) * mag;
-      this.camera.position.set(ox, baseH, oz);
-      this.camera.lookAt(ox * 0.4, 0, oz * 0.4);
+      this.camera.position.set(ox, baseH, zShift + oz);
+      this.camera.lookAt(ox * 0.4, 0, zShift + oz * 0.4);
       this.shakeTrauma = Math.max(0, this.shakeTrauma - dt * 2.4);
     } else {
-      this.camera.position.set(0, baseH, 0);
-      this.camera.lookAt(0, 0, 0);
+      this.camera.position.set(0, baseH, zShift);
+      this.camera.lookAt(0, 0, zShift);
     }
   }
 
@@ -1447,7 +1604,8 @@ export class ArenaEngine {
     }
 
     // Final 5.0s countdown ticks
-    const remainingMs = Math.max(0, ROUND_DURATION_MS - this.elapsedMs);
+    const roundDur = this.getRoundDurationMs();
+    const remainingMs = Math.max(0, roundDur - this.elapsedMs);
     if (remainingMs <= 5000 && remainingMs > 0) {
       const sec = Math.ceil(remainingMs / 1000);
       if (sec !== this.lastCountdownBeepSec) {
@@ -1464,14 +1622,16 @@ export class ArenaEngine {
     else if (this.activeGameId === 'hot_potato') this.stepHotPotato(dt, dtMs);
 
     // Move runners (human + bots)
-    this.stepRunnerMovement(dt, dtMs);
+    if (this.mode === 'playing') {
+      this.stepRunnerMovement(dt, dtMs);
+    }
 
     // Clear one-shot actions
     this.pendingLockAction = false;
     this.pendingQuickPad = null;
 
-    // Check round deadline (30,000 ms)
-    if (this.elapsedMs >= ROUND_DURATION_MS) {
+    // Check round deadline
+    if (this.mode === 'playing' && this.elapsedMs >= roundDur) {
       this.finishRound();
     }
   }
@@ -1488,6 +1648,8 @@ export class ArenaEngine {
         r.y = Math.max(-2.4, r.y + r.vy * dt);
         continue;
       }
+      if (r.eliminated) continue;
+      if (this.activeGameId === 'bottle_chime' || this.activeGameId === 'circuit_breaker') continue;
 
       let moveX = 0;
       let moveZ = 0;
@@ -1526,14 +1688,6 @@ export class ArenaEngine {
       }
       if (r.burstActiveMs > 0) speed *= 1.55;
 
-      // Freeze check in Circuit Breaker
-      if (this.activeGameId === 'circuit_breaker' && this.cbSpec?.mode === 'FREEZE') {
-        const dist = Math.hypot(r.x - r.lastTickX, r.z - r.lastTickZ);
-        if (dist > 0.28 || mag > 0.25) {
-          r.movedSinceTick = true;
-        }
-      }
-
       // Exponential smoothing for responsive acceleration without skating
       const accel = 1 - Math.exp(-14 * dt);
       r.vx += (moveX * speed - r.vx) * accel;
@@ -1559,6 +1713,7 @@ export class ArenaEngine {
     for (let i = 0; i < this.runners.length; i++) {
       for (let j = i + 1; j < this.runners.length; j++) {
         if (this.runners[i].dropped || this.runners[j].dropped) continue;
+        if (this.runners[i].eliminated || this.runners[j].eliminated) continue;
         resolveRunnerSeparation(this.runners[i], this.runners[j], RUNNER_RADIUS * 2.05);
       }
     }
@@ -1586,20 +1741,8 @@ export class ArenaEngine {
         r.botTargetX = coord.x + (rng() - 0.5) * 0.8;
         r.botTargetZ = coord.z + (rng() - 0.5) * 0.8;
       }
-    } else if (this.activeGameId === 'bottle_chime' && this.bcSpec) {
-      if (this.bcCueStep < 4) {
-        return { x: 0 - r.x, z: 0.0 - r.z };
-      }
-      if (r.lastWaveHandled !== this.bcWaveIdx) {
-        const waveElapsed = this.bcWaveElapsedMs - this.bcSprintStartMs;
-        if (waveElapsed > r.botReactDelayMs) {
-          const padIdx = r.botWillErr ? (this.bcSpec.correctIndex + 1) % 3 : this.bcSpec.correctIndex;
-          r.botTargetX = this.bcPadCoords[padIdx].x;
-          r.botTargetZ = this.bcPadCoords[padIdx].z;
-        } else {
-          return { x: 0, z: 0 };
-        }
-      }
+    } else if (this.activeGameId === 'bottle_chime') {
+      return { x: 0, z: 0 };
     } else if (this.activeGameId === 'ebb_flow' && this.efSpec) {
       if (r.botDecisionTimer <= 0) {
         r.botDecisionTimer = 380;
@@ -1613,7 +1756,7 @@ export class ArenaEngine {
       if (this.tmPhase === 'sprint') {
         if (r.botDecisionTimer <= 0) {
           r.botDecisionTimer = 500;
-          const chooseSafe = rng() < 0.42 + skill * 0.48;
+          const chooseSafe = rng() < 0.48 + skill * 0.42;
           const pool = chooseSafe
             ? this.tmSpec.safeSlots
             : [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
@@ -1626,18 +1769,20 @@ export class ArenaEngine {
       }
     } else if (this.activeGameId === 'hot_potato') {
       const carrier = this.runners[this.hpCarrierIdx];
+      if (!carrier || carrier.eliminated) return { x: 0, z: 0 };
       if (r.seatIndex === this.hpCarrierIdx) {
-        // Chase nearest non-carrier runner
-        let best = this.runners[(r.seatIndex + 1) % 4];
+        // Chase nearest non-eliminated runner
+        let best: SimRunner | null = null;
         let bestD = Infinity;
         for (const o of this.runners) {
-          if (o.seatIndex === r.seatIndex) continue;
+          if (o.seatIndex === r.seatIndex || o.eliminated) continue;
           const d = Math.hypot(o.x - r.x, o.z - r.z);
           if (d < bestD) {
             bestD = d;
             best = o;
           }
         }
+        if (!best) return { x: 0, z: 0 };
         return { x: best.x - r.x, z: best.z - r.z };
       } else {
         // Evade carrier while circling arena center
@@ -1662,50 +1807,101 @@ export class ArenaEngine {
   // =========================================================================
   private stepCircuitBreaker(_dt: number, dtMs: number): void {
     this.cbTickElapsedMs += dtMs;
+    if (this.cbFlipFlashMs > 0) this.cbFlipFlashMs = Math.max(0, this.cbFlipFlashMs - dtMs);
+    if (this.cbBreachFlashMs > 0) this.cbBreachFlashMs = Math.max(0, this.cbBreachFlashMs - dtMs);
     if (!this.cbSpec) return;
 
-    if (this.cbTickElapsedMs >= this.cbTickDurationMs) {
-      // Score every runner at tick boundary
-      this.runners.forEach((r) => {
-        const padIdx = this.findCircuitPad(r.x, r.z);
-        const res = scoreCircuitTick(this.cbSpec!, padIdx, r.movedSinceTick);
-        r.roundRaw += res.delta;
-        r.statusTag = res.ruling;
-        r.rulingSummary = res.ruling;
-        r.lastTickX = r.x;
-        r.lastTickZ = r.z;
-        r.movedSinceTick = false;
-        if (r.participant.isHuman) {
-          if (res.delta > 0) {
-            this.sound.playLockIn();
-            this.triggerBanner(`${res.ruling} +${res.delta}`, 'ok');
-            this.spawnBurst(r.x, 0.35, r.z, 0x4ade80, 10, 3.0);
-          } else {
-            this.sound.playBuzzer();
-            this.triggerBanner(`${res.ruling} ${res.delta}`, 'bad');
-            this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.45);
-            this.spawnBurst(r.x, 0.35, r.z, 0xef4444, 12, 3.4);
-          }
-        }
-      });
-
-      this.refreshCircuitPads('ok', this.cbSpec.validPadIndex);
-
-      // Advance to next rule plate
-      this.cbTickIdx++;
-      this.cbTickElapsedMs = 0;
-      this.cbSpec = generateCircuitTick(this.roundSeed, this.cbTickIdx);
+    // Trigger dramatic mid-round rule flip!
+    if (
+      !this.cbFlipped &&
+      this.cbSpec.flipAtFraction !== null &&
+      this.cbTickElapsedMs >= this.cbTickDurationMs * this.cbSpec.flipAtFraction
+    ) {
+      this.cbFlipped = true;
+      this.cbFlipFlashMs = 700;
+      this.hitstopMs = 30;
+      this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.55);
+      this.sound.playRuleFlip();
+      this.triggerBanner(`RULE FLIP! ${this.cbSpec.flippedTargetLabel ?? ''}`, 'warn');
       this.refreshCircuitPads('none');
       this.emitHudSnapshot();
     }
-  }
 
-  private findCircuitPad(x: number, z: number): number {
-    for (let i = 0; i < 4; i++) {
-      const c = this.cbPadCoords[i];
-      if (Math.abs(x - c.x) <= 1.32 && Math.abs(z - c.z) <= 1.22) return i;
+    // Bots tap deterministically during the micro-tick
+    const activeMode = this.cbFlipped && this.cbSpec.flippedMode ? this.cbSpec.flippedMode : this.cbSpec.mode;
+    const validIdx =
+      this.cbFlipped && this.cbSpec.flippedValidPadIndex !== undefined
+        ? this.cbSpec.flippedValidPadIndex
+        : this.cbSpec.validPadIndex;
+
+    for (const r of this.runners) {
+      if (r.participant.isHuman || this.cbBotDone[r.seatIndex]) continue;
+      if (this.cbTickElapsedMs >= this.cbBotTapTimers[r.seatIndex]) {
+        this.cbBotDone[r.seatIndex] = true;
+        const rng = mulberry32(deriveSeed(this.roundSeed, 'cb-ai', this.cbTickIdx, r.seatIndex));
+        if (activeMode === 'FREEZE') {
+          const twitch = rng() > 0.52 + r.participant.skillRating * 0.42;
+          const res = scoreCircuitTick(this.cbSpec, twitch ? 0 : -1, twitch, 800, this.cbBotStreaks[r.seatIndex], this.cbFlipped);
+          this.cbBotStreaks[r.seatIndex] = res.nextStreak;
+          if (twitch) {
+            r.roundRaw += res.delta;
+            r.statusTag = 'BREACH';
+          } else {
+            r.roundRaw += res.delta;
+            r.statusTag = 'HELD';
+          }
+        } else {
+          const ok = rng() < 0.44 + r.participant.skillRating * 0.46;
+          const choice = ok ? validIdx : (validIdx + 1) % 4;
+          const res = scoreCircuitTick(this.cbSpec, choice, false, this.cbTickElapsedMs, this.cbBotStreaks[r.seatIndex], this.cbFlipped);
+          this.cbBotStreaks[r.seatIndex] = res.nextStreak;
+          r.roundRaw += res.delta;
+          r.statusTag = ok ? `LOCK +${res.delta}` : 'WRONG';
+        }
+      }
     }
-    return -1;
+
+    if (this.cbTickElapsedMs >= this.cbTickDurationMs) {
+      // Score human at tick boundary if they haven't tapped yet
+      const human = this.runners.find((r) => r.participant.isHuman);
+      if (human && this.cbHumanResult === 'pending') {
+        const res = scoreCircuitTick(
+          this.cbSpec,
+          -1,
+          false,
+          this.cbTickDurationMs,
+          this.cbHumanStreak,
+          this.cbFlipped,
+        );
+        this.cbHumanStreak = res.nextStreak;
+        human.roundRaw += res.delta;
+        human.statusTag = res.delta > 0 ? `${res.ruling} +${res.delta}` : `${res.ruling} ${res.delta}`;
+        human.rulingSummary = human.statusTag;
+        if (res.delta > 0) {
+          this.cbHumanResult = 'held';
+          this.sound.playStreakChime(this.cbHumanStreak);
+          this.triggerBanner(`FREEZE HELD +${res.delta}!`, 'ok');
+        } else {
+          this.cbHumanResult = 'bad';
+          this.cbBreachFlashMs = 350;
+          this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.45);
+          this.sound.playBuzzer();
+          this.triggerBanner(`TIMEOUT ${res.delta}`, 'bad');
+        }
+      }
+
+      // Advance to next rapid-fire micro-tick
+      this.cbTickIdx++;
+      this.cbTickElapsedMs = 0;
+      this.cbFlipped = false;
+      this.cbHumanChoice = null;
+      this.cbHumanResult = 'pending';
+      this.cbSpec = generateCircuitTick(this.roundSeed, this.cbTickIdx, this.elapsedMs);
+      this.cbTickDurationMs = this.cbSpec.durationMs;
+      this.initCircuitBotTimers();
+      this.refreshCircuitPads('none');
+      this.emitHudSnapshot();
+    }
   }
 
   private stepBottleChime(dt: number, dtMs: number): void {
@@ -1714,121 +1910,192 @@ export class ArenaEngine {
 
     const t = this.bcWaveElapsedMs;
     let targetAngle = 0;
-    let nextStep = this.bcCueStep;
+    let targetCoverY = 3.8;
+    let showCovers = false;
 
-    if (t < 900) {
-      nextStep = 0; // Reference chime
-      targetAngle = 0;
-    } else if (t < 1600) {
-      nextStep = 1; // Bottle 0
-      targetAngle = 0.72;
-    } else if (t < 2300) {
-      nextStep = 2; // Bottle 1
-      targetAngle = 0;
-    } else if (t < 3000) {
-      nextStep = 3; // Bottle 2
-      targetAngle = -0.72;
-    } else {
-      nextStep = 4; // Sprint & Lock window
-      targetAngle = 0;
+    if (this.bcPhase === 'playing_bottles') {
+      let step = 0;
+      if (t < 850) {
+        step = 0;
+        targetAngle = 0.72;
+      } else if (t < 1700) {
+        step = 1;
+        targetAngle = 0;
+      } else if (t < 2550) {
+        step = 2;
+        targetAngle = -0.72;
+      } else {
+        this.bcPhase = 'covering';
+        this.bcBottleStep = -1;
+        this.sound.playTick(false);
+        this.emitHudSnapshot();
+      }
+      if (this.bcPhase === 'playing_bottles' && step !== this.bcBottleStep) {
+        this.bcBottleStep = step;
+        this.bcBottles.forEach((b) => (b.neckRingMat.emissiveIntensity = 0.25));
+        const activeBottle = this.bcBottles[step];
+        if (activeBottle) {
+          activeBottle.neckRingMat.emissiveIntensity = 2.8;
+          this.sound.playBottleChime(this.bcSpec.bottlesHz[step], false);
+          this.spawnBurst(
+            activeBottle.group.position.x,
+            1.7,
+            -2.1,
+            BOTTLE_COLORS[step].num,
+            8,
+            2.0,
+          );
+        }
+        this.emitHudSnapshot();
+      }
+    } else if (this.bcPhase === 'covering') {
+      showCovers = true;
+      targetCoverY = 0;
+      if (t >= 3400) {
+        this.bcPhase = 'playing_target';
+        this.bcTargetPlayed = false;
+        this.bcBottles.forEach((b) => (b.neckRingMat.emissiveIntensity = 0.25));
+        this.emitHudSnapshot();
+      }
+    } else if (this.bcPhase === 'playing_target') {
+      showCovers = true;
+      targetCoverY = 0;
+      if (!this.bcTargetPlayed) {
+        this.bcTargetPlayed = true;
+        this.sound.playBottleChime(this.bcSpec.targetHz, true);
+        if (this.bcRefRingMat) this.bcRefRingMat.emissiveIntensity = 2.8;
+      }
+      if (t >= 4400) {
+        this.bcPhase = 'selecting';
+        this.bcSelectStartMs = t;
+        this.bcSelectedBottle = null; // Box MUST start empty!
+        this.bcHumanPickTimeMs = Infinity;
+        this.bcWinnerIdx = null;
+        if (this.bcRefRingMat) this.bcRefRingMat.emissiveIntensity = 0.3;
+
+        // Deterministic bot choices & timestamps (no confirm button — whatever is in each box counts!)
+        this.bcBotPicked = [false, false, false, false];
+        this.bcBotChoices = this.runners.map((r) => {
+          if (r.participant.isHuman) return null;
+          const rng = mulberry32(deriveSeed(this.roundSeed, 'bc-err', this.bcWaveIdx, r.seatIndex));
+          const ok = rng() < 0.38 + r.participant.skillRating * 0.44;
+          return ok ? this.bcSpec!.correctIndex : (this.bcSpec!.correctIndex + 1 + (r.seatIndex % 2)) % 3;
+        });
+        this.bcBotPickTimers = this.runners.map((r) => {
+          if (r.participant.isHuman) return Infinity;
+          const rng = mulberry32(deriveSeed(this.roundSeed, 'bc-bot', this.bcWaveIdx, r.seatIndex));
+          return 2200 + (1 - r.participant.skillRating * 0.5) * 2600 + rng() * 1400;
+        });
+        this.runners.forEach((r) => {
+          r.statusTag = 'EMPTY';
+        });
+        this.emitHudSnapshot();
+      }
+    } else if (this.bcPhase === 'selecting') {
+      showCovers = true;
+      targetCoverY = 0;
+      const selElapsed = t - this.bcSelectStartMs;
+
+      // Mark bots as having placed a bottle inside their box (without revealing color)
+      for (const r of this.runners) {
+        if (r.participant.isHuman) {
+          this.bcBotPicked[r.seatIndex] = this.bcSelectedBottle !== null;
+        } else if (!this.bcBotPicked[r.seatIndex] && selElapsed >= this.bcBotPickTimers[r.seatIndex]) {
+          this.bcBotPicked[r.seatIndex] = true;
+          r.statusTag = 'SET';
+        }
+      }
+
+      // Auto-resolve when timer ends — NO confirm button! The bottle currently in your box IS your choice!
+      if (selElapsed >= this.bcSelectWindowMs) {
+        let bestSeat: number | null = null;
+        let bestTime = Infinity;
+        for (const r of this.runners) {
+          const choice = r.participant.isHuman ? this.bcSelectedBottle : this.bcBotChoices[r.seatIndex];
+          const pickTime = r.participant.isHuman ? this.bcHumanPickTimeMs : this.bcBotPickTimers[r.seatIndex];
+          if (choice === this.bcSpec.correctIndex && pickTime < bestTime) {
+            bestTime = pickTime;
+            bestSeat = r.seatIndex;
+          }
+        }
+
+        this.bcWinnerIdx = bestSeat;
+        this.bcPhase = 'reveal';
+        this.bcRevealStartMs = t;
+
+        if (bestSeat !== null) {
+          const winner = this.runners[bestSeat];
+          winner.roundRaw += 1;
+          winner.statusTag = 'WON +1';
+          winner.rulingSummary = `R${this.bcWaveIdx + 1} +1`;
+          winner.submittedAtMs = Math.round(this.elapsedMs);
+          if (winner.participant.isHuman) {
+            this.sound.playStreakChime(2);
+            this.triggerBanner('FASTEST MATCH — YOU WIN +1 PT!', 'ok');
+          } else {
+            this.sound.playBuzzer();
+            this.triggerBanner(`${winner.participant.handle} WON ROUND ${this.bcWaveIdx + 1}`, 'warn');
+          }
+          const winBottle = this.bcBottles[this.bcSpec.correctIndex];
+          if (winBottle) {
+            this.spawnBurst(
+              winBottle.group.position.x,
+              1.6,
+              -2.1,
+              BOTTLE_COLORS[this.bcSpec.correctIndex].num,
+              14,
+              2.8,
+            );
+          }
+        } else {
+          this.sound.playBuzzer();
+          this.triggerBanner(
+            `NO WINNER · ${BOTTLE_COLORS[this.bcSpec.correctIndex].name.toUpperCase()}`,
+            'info',
+          );
+        }
+        this.emitHudSnapshot();
+      }
+    } else if (this.bcPhase === 'reveal') {
+      showCovers = true;
+      targetCoverY = 3.8;
+      const winBottle = this.bcBottles[this.bcSpec.correctIndex];
+      if (winBottle) winBottle.neckRingMat.emissiveIntensity = 3.0;
+
+      if (t - this.bcRevealStartMs >= 2200) {
+        if (this.bcWaveIdx + 1 >= this.bcTotalRounds) {
+          this.finishRound();
+          return;
+        }
+        this.bcWaveIdx++;
+        this.bcWaveElapsedMs = 0;
+        this.bcPhase = 'playing_bottles';
+        this.bcBottleStep = -1;
+        this.bcSelectedBottle = null;
+        this.bcHumanPickTimeMs = Infinity;
+        this.bcWinnerIdx = null;
+        this.bcBotPicked = [false, false, false, false];
+        this.bcTargetPlayed = false;
+        this.bcSpec = generateBottleWave(this.roundSeed, this.bcWaveIdx);
+        this.refreshBottleVisualsForWave();
+        this.runners.forEach((r) => {
+          r.statusTag = 'LISTEN';
+        });
+        this.emitHudSnapshot();
+      }
     }
 
+    // Smoothly animate striker arm & opaque steel bottle covers
     if (this.bcStrikerPivot) {
       const k = 1 - Math.exp(-14 * dt);
       this.bcStrikerPivot.rotation.y += (targetAngle - this.bcStrikerPivot.rotation.y) * k;
     }
-
-    if (nextStep !== this.bcCueStep) {
-      this.bcCueStep = nextStep;
-      this.bcBottles.forEach((b) => (b.neckRingMat.emissiveIntensity = 0.12));
-      if (this.bcRefRingMat) this.bcRefRingMat.emissiveIntensity = 0.25;
-
-      if (nextStep === 0) {
-        this.sound.playBottleChime(this.bcSpec.targetHz, true);
-        if (this.bcRefRingMat) this.bcRefRingMat.emissiveIntensity = 2.4;
-      } else if (nextStep >= 1 && nextStep <= 3) {
-        const bi = nextStep - 1;
-        this.sound.playBottleChime(this.bcSpec.bottlesHz[bi], false);
-        this.bcBottles[bi].neckRingMat.emissiveIntensity = 2.6;
-        this.spawnBurst(
-          this.bcBottles[bi].group.position.x,
-          1.7,
-          -2.3,
-          0xeab308,
-          6,
-          1.8,
-        );
-      } else if (nextStep === 4) {
-        this.bcSprintStartMs = t;
-        this.runners.forEach((r) => {
-          const rng = mulberry32(deriveSeed(this.roundSeed, 'bc-ai', this.bcWaveIdx, r.seatIndex));
-          r.botReactDelayMs = Math.round((1.0 - r.participant.skillRating * 0.6) * 1400 + rng() * 600);
-          r.botWillErr = rng() > 0.4 + r.participant.skillRating * 0.5;
-          r.lockedPad = null;
-          r.statusTag = 'LISTEN';
-        });
-      }
-      this.emitHudSnapshot();
-    }
-
-    // Lock-in check during sprint phase
-    if (this.bcCueStep === 4) {
-      const accents = ['#38BDF8', '#EAB308', '#4ADE80'];
-      for (const r of this.runners) {
-        if (r.lastWaveHandled === this.bcWaveIdx) continue;
-        let padIdx = -1;
-        if (r.participant.isHuman && this.pendingQuickPad !== null) {
-          padIdx = this.pendingQuickPad;
-          r.x = this.bcPadCoords[padIdx].x;
-          r.z = this.bcPadCoords[padIdx].z;
-        } else {
-          for (let i = 0; i < 3; i++) {
-            const c = this.bcPadCoords[i];
-            if (Math.abs(r.x - c.x) <= 1.1 && Math.abs(r.z - c.z) <= 1.0) {
-              padIdx = i;
-              break;
-            }
-          }
-        }
-        if (padIdx !== -1 && (!r.participant.isHuman || this.pendingLockAction || this.pendingQuickPad !== null || Math.abs(r.z - 2.2) < 0.72)) {
-          r.lastWaveHandled = this.bcWaveIdx;
-          r.lockedPad = padIdx;
-          const reactionMs = Math.max(0, this.bcWaveElapsedMs - this.bcSprintStartMs);
-          const ok = padIdx === this.bcSpec.correctIndex;
-          const scored = scoreBottleMatch(ok, reactionMs);
-          r.roundRaw += scored.delta;
-          r.statusTag = scored.ruling;
-          r.rulingSummary = scored.ruling;
-          r.submittedAtMs = Math.round(this.elapsedMs);
-          if (r.participant.isHuman) {
-            drawBottlePadCanvas(this.bcPadCanvases[padIdx].ctx, String(padIdx + 1), accents[padIdx], ok ? 'ok' : 'bad');
-            this.bcPadCanvases[padIdx].tex.needsUpdate = true;
-            if (ok) {
-              this.sound.playLockIn();
-              this.triggerBanner(`MATCH +${scored.delta}`, 'ok');
-              this.spawnBurst(r.x, 0.4, r.z, 0x4ade80, 10, 3.0);
-            } else {
-              this.sound.playBuzzer();
-              this.triggerBanner('VOID — WRONG CHIME', 'bad');
-            }
-            this.emitHudSnapshot();
-          }
-        }
-      }
-    }
-
-    if (this.bcWaveElapsedMs >= this.bcWaveDurationMs && this.elapsedMs < ROUND_DURATION_MS - 1200) {
-      this.bcWaveIdx++;
-      this.bcWaveElapsedMs = 0;
-      this.bcCueStep = -1;
-      this.bcSpec = generateBottleWave(this.roundSeed, this.bcWaveIdx);
-      this.refreshBottleVisualsForWave();
-      this.runners.forEach((r) => {
-        r.z = Math.min(r.z, 0.25);
-        r.lockedPad = null;
-      });
-      this.emitHudSnapshot();
-    }
+    const ck = 1 - Math.exp(-10 * dt);
+    this.bcCoversY += (targetCoverY - this.bcCoversY) * ck;
+    this.bcBottles.forEach((b) => {
+      b.coverMesh.visible = showCovers;
+      b.coverMesh.position.y = this.bcCoversY;
+    });
   }
 
   private stepEbbFlow(dt: number, dtMs: number): void {
@@ -1845,12 +2112,14 @@ export class ArenaEngine {
     });
 
     if (this.efCueElapsedMs >= this.efSpec.intervalMs) {
+      const prevDir = this.efSpec.correctDir;
       this.runners.forEach((r) => {
+        if (r.eliminated) return;
         const lane = laneFromPosition(r, 1.55);
-        const ok = lane === this.efSpec!.correctDir;
+        const ok = lane === prevDir;
         if (ok) {
           r.roundRaw += 20;
-          r.statusTag = 'LANE +20';
+          r.statusTag = 'SAFE +20';
           r.rulingSummary = `${this.efCueIdx + 1} CUE`;
           if (r.participant.isHuman) {
             this.sound.playLockIn();
@@ -1858,18 +2127,38 @@ export class ArenaEngine {
             this.spawnBurst(r.x, 0.3, r.z, activeHex, 8, 2.5);
           }
         } else {
-          r.statusTag = 'MISS';
+          r.eliminated = true;
+          r.dropped = true;
+          r.vy = -1.2;
+          r.statusTag = 'ELIMINATED';
+          r.rulingSummary = `OUT W${this.efCueIdx + 1}`;
+          r.submittedAtMs = Math.round(this.elapsedMs);
+          this.spawnBurst(r.x, 0.35, r.z, 0xef4444, 16, 3.6);
           if (r.participant.isHuman) {
             this.sound.playBuzzer();
-            this.triggerBanner(`NEED ${this.efSpec!.correctDir}`, 'warn');
+            this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.65);
+            this.triggerBanner(`ELIMINATED — NEED ${prevDir}`, 'bad');
           }
         }
       });
 
-      const correctMat = this.efBayLights[this.efSpec.correctDir];
+      const correctMat = this.efBayLights[prevDir];
       if (correctMat) {
         correctMat.color.setHex(0x4ade80);
         correctMat.opacity = 0.85;
+      }
+
+      const active = this.getActiveRunners();
+      if (active.length <= 1) {
+        if (active.length === 1) {
+          active[0].roundRaw += 40;
+          active[0].statusTag = 'WINNER +40';
+          active[0].rulingSummary = 'LAST STANDING';
+          this.triggerBanner(`${active[0].participant.handle} WINS ROUND!`, 'ok');
+        }
+        this.emitHudSnapshot();
+        this.finishRound();
+        return;
       }
 
       this.efCueIdx++;
@@ -1884,7 +2173,7 @@ export class ArenaEngine {
     const driftV = directionVector(this.efSpec.driftDir);
     const arrowV = directionVector(this.efSpec.arrowDir);
     const arrowAngle = Math.atan2(arrowV.x, -arrowV.z);
-    const speed = 2.6 + Math.min(2.2, (this.elapsedMs / 30000) * 2.2);
+    const speed = 2.6 + Math.min(2.6, (this.elapsedMs / 56000) * 2.6);
 
     const swarmMat = this.efSwarmMesh.material as THREE.MeshStandardMaterial;
     const tint = this.efSpec.mode === 'ARROWS' ? 0x38bdf8 : 0xeab308;
@@ -1915,76 +2204,38 @@ export class ArenaEngine {
     if (!this.tmSpec) return;
 
     const t = this.tmWaveElapsedMs;
-    if (t < 3000) {
+    const revealEndMs = this.tmBeatMs * 4;
+    const sprintEndMs = revealEndMs + 5000;
+    if (t < revealEndMs) {
+      // 4 sequential random reveal beats flashing `flashCount` (3 -> 4 -> 5 -> 6 -> 7 -> 8) squares!
       this.tmPhase = 'reveal';
-    } else if (t < 6000) {
+      const beat = Math.min(3, Math.floor(t / this.tmBeatMs));
+      const localMs = t - beat * this.tmBeatMs;
+      const shouldShow = localMs < this.tmBeatMs * 0.72;
+
+      if (beat !== this.tmRevealBeat || shouldShow !== this.tmRevealShown) {
+        this.tmRevealBeat = beat;
+        this.tmRevealShown = shouldShow;
+        const batchSet = new Set(shouldShow ? this.tmSpec.revealBatches[beat] : []);
+        this.tmSlots.forEach((slot, idx) => {
+          drawTrapdoorIconCanvas(slot.ctx, batchSet.has(idx) ? this.tmSpec!.icons[idx] : 'hidden');
+          slot.tex.needsUpdate = true;
+        });
+        if (shouldShow) {
+          this.sound.playTick(false);
+        }
+        this.emitHudSnapshot();
+      }
+    } else if (t < sprintEndMs) {
+      // Show target object on the board and let players sprint to a matching square!
       if (this.tmPhase === 'reveal') {
-        this.tmPhase = 'swap';
-        // Hide all icons before visible swaps
+        this.tmPhase = 'sprint';
         this.tmSlots.forEach((slot) => {
           drawTrapdoorIconCanvas(slot.ctx, 'hidden');
           slot.tex.needsUpdate = true;
         });
-        this.sound.playTick(false);
-        this.emitHudSnapshot();
-      }
-      // Execute kinetic visible tile swaps across the 3.0s window
-      const swapCount = this.tmSpec.swaps.length;
-      const segDur = 3000 / Math.max(1, swapCount);
-      const sIdx = Math.min(swapCount - 1, Math.floor((t - 3000) / segDur));
-      const localU = Math.min(1, ((t - 3000) - sIdx * segDur) / segDur);
-
-      if (sIdx > this.tmSwapProgressIdx) {
-        // Commit previous swap into canonical positions
-        if (this.tmSwapProgressIdx >= 0) {
-          const [pa, pb] = this.tmSpec.swaps[this.tmSwapProgressIdx];
-          const tmp = this.tmSlots[pa];
-          this.tmSlots[pa] = this.tmSlots[pb];
-          this.tmSlots[pb] = tmp;
-          // Re-snap base positions to slot grid
-          const tilePitch = 1.9;
-          [pa, pb].forEach((idx) => {
-            const row = Math.floor(idx / 4);
-            const col = idx % 4;
-            this.tmSlots[idx].baseX = -1.5 * tilePitch + col * tilePitch;
-            this.tmSlots[idx].baseZ = -1.5 * tilePitch + row * tilePitch;
-            this.tmSlots[idx].pivot.position.set(this.tmSlots[idx].baseX - 0.85, 0, this.tmSlots[idx].baseZ);
-          });
-        }
-        this.tmSwapProgressIdx = sIdx;
-        this.sound.playTick(false);
-      }
-
-      const [a, b] = this.tmSpec.swaps[sIdx];
-      const slotA = this.tmSlots[a];
-      const slotB = this.tmSlots[b];
-      const smooth = localU * localU * (3 - 2 * localU);
-      const arc = Math.sin(smooth * Math.PI) * 0.42;
-      const ax = slotA.baseX + (slotB.baseX - slotA.baseX) * smooth;
-      const az = slotA.baseZ + (slotB.baseZ - slotA.baseZ) * smooth + arc;
-      const bx = slotB.baseX + (slotA.baseX - slotB.baseX) * smooth;
-      const bz = slotB.baseZ + (slotA.baseZ - slotB.baseZ) * smooth - arc;
-      slotA.pivot.position.set(ax - 0.85, 0.08 * arc, az);
-      slotB.pivot.position.set(bx - 0.85, 0.08 * arc, bz);
-    } else if (t < 9000) {
-      if (this.tmPhase === 'swap') {
-        // Finalize last swap
-        if (this.tmSwapProgressIdx >= 0 && this.tmSwapProgressIdx < this.tmSpec.swaps.length) {
-          const [pa, pb] = this.tmSpec.swaps[this.tmSwapProgressIdx];
-          const tmp = this.tmSlots[pa];
-          this.tmSlots[pa] = this.tmSlots[pb];
-          this.tmSlots[pb] = tmp;
-          const tilePitch = 1.9;
-          [pa, pb].forEach((idx) => {
-            const row = Math.floor(idx / 4);
-            const col = idx % 4;
-            this.tmSlots[idx].baseX = -1.5 * tilePitch + col * tilePitch;
-            this.tmSlots[idx].baseZ = -1.5 * tilePitch + row * tilePitch;
-            this.tmSlots[idx].pivot.position.set(this.tmSlots[idx].baseX - 0.85, 0, this.tmSlots[idx].baseZ);
-          });
-        }
-        this.tmPhase = 'sprint';
-        this.triggerBanner('SPRINT TO TARGET TILE', 'info');
+        this.sound.playTick(true);
+        this.triggerBanner(`FIND ${this.tmSpec.targetIcon.toUpperCase()}!`, 'warn');
         this.emitHudSnapshot();
       }
     } else {
@@ -1993,38 +2244,41 @@ export class ArenaEngine {
         if (!this.tmDroppedSounded) {
           this.tmDroppedSounded = true;
           this.sound.playHatchSlam();
-          this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.55);
+          this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.65);
 
-          // Reveal faces and hinge open all non-target / skull hatches
+          // Reveal all 16 faces and hinge open all non-target hatches
           const safeSet = new Set(this.tmSpec.safeSlots);
           this.tmSlots.forEach((slot, idx) => {
-            drawTrapdoorIconCanvas(slot.ctx, this.tmSpec!.finalIcons[idx]);
+            drawTrapdoorIconCanvas(slot.ctx, this.tmSpec!.icons[idx]);
             slot.tex.needsUpdate = true;
             if (!safeSet.has(idx)) {
               slot.targetHinge = -Math.PI * 0.52;
             }
           });
 
-          // Evaluate survivors
+          // Evaluate active runners; off-target runners fall & are eliminated
           this.runners.forEach((r) => {
+            if (r.eliminated) return;
             const slotIdx = this.findTrapdoorSlot(r.x, r.z);
             if (slotIdx !== -1 && safeSet.has(slotIdx)) {
               r.roundRaw += 50;
               r.statusTag = 'SAFE +50';
               r.rulingSummary = 'SURVIVED';
               if (r.participant.isHuman) {
-                this.sound.playLockIn();
+                this.sound.playStreakChime(this.tmWaveIdx + 1);
                 this.triggerBanner('SAFE HATCH +50', 'ok');
                 this.spawnBurst(r.x, 0.25, r.z, 0x4ade80, 12, 3.2);
               }
             } else {
               r.dropped = true;
+              r.eliminated = true;
               r.vy = 0.5;
-              r.statusTag = 'DROPPED';
-              r.rulingSummary = 'FELL';
+              r.statusTag = 'ELIMINATED';
+              r.rulingSummary = `DROPPED W${this.tmWaveIdx + 1}`;
+              r.submittedAtMs = Math.round(this.elapsedMs);
               if (r.participant.isHuman) {
                 this.sound.playBuzzer();
-                this.triggerBanner('TRAPDOOR DROPPED', 'bad');
+                this.triggerBanner('FELL OFF — ELIMINATED', 'bad');
                 this.spawnBurst(r.x, -0.2, r.z, 0xf97316, 16, 3.8);
               }
             }
@@ -2041,7 +2295,18 @@ export class ArenaEngine {
       slot.pivot.rotation.z = slot.hingeAngle;
     }
 
-    if (this.tmWaveElapsedMs >= this.tmWaveDurationMs && this.elapsedMs < ROUND_DURATION_MS - 2500) {
+    if (this.tmWaveElapsedMs >= this.tmWaveDurationMs) {
+      const active = this.getActiveRunners();
+      if (active.length <= 1 || this.tmWaveIdx >= 5) {
+        if (active.length === 1) {
+          active[0].roundRaw += 40;
+          active[0].statusTag = 'WINNER +40';
+          active[0].rulingSummary = 'LAST STANDING';
+        }
+        this.emitHudSnapshot();
+        this.finishRound();
+        return;
+      }
       this.startTrapdoorWave(this.tmWaveIdx + 1);
       this.emitHudSnapshot();
     }
@@ -2085,45 +2350,58 @@ export class ArenaEngine {
       }
     }
 
-    // Check bomb collision transfer (dist < 0.78, 0.6s tag-back cooldown)
+    // Check bomb collision transfer strictly among active (non-eliminated) runners
     const carrier = this.runners[this.hpCarrierIdx];
-    for (let i = 0; i < this.runners.length; i++) {
-      if (i === this.hpCarrierIdx) continue;
-      const target = this.runners[i];
-      if (canTransferBomb(carrier, target, this.hpTagCooldownMs)) {
-        this.hpCarrierIdx = i;
-        this.hpTagCooldownMs = BOMB_TAG_COOLDOWN_MS;
-        this.attachBombToRunner(i);
-        this.sound.playTagPass();
-        this.spawnBurst(target.x, 1.1, target.z, 0xfb923c, 10, 3.0);
-        this.hitstopMs = 35;
-        this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.25);
-        if (target.participant.isHuman) {
-          this.triggerBanner('YOU HAVE THE BOMB', 'bad');
-        } else if (carrier.participant.isHuman) {
-          this.triggerBanner('BOMB PASSED', 'ok');
+    if (carrier && !carrier.eliminated) {
+      for (let i = 0; i < this.runners.length; i++) {
+        if (i === this.hpCarrierIdx) continue;
+        const target = this.runners[i];
+        if (target.eliminated) continue;
+        if (canTransferBomb(carrier, target, this.hpTagCooldownMs)) {
+          this.hpCarrierIdx = i;
+          this.hpTagCooldownMs = BOMB_TAG_COOLDOWN_MS;
+          this.attachBombToRunner(i);
+          this.sound.playTagPass();
+          this.spawnBurst(target.x, 1.1, target.z, 0xfb923c, 10, 3.0);
+          this.hitstopMs = 35;
+          this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.25);
+          if (target.participant.isHuman) {
+            this.triggerBanner('YOU HAVE THE BOMB', 'bad');
+          } else if (carrier.participant.isHuman) {
+            this.triggerBanner('BOMB PASSED', 'ok');
+          }
+          this.emitHudSnapshot();
+          break;
         }
-        this.emitHudSnapshot();
-        break;
       }
     }
 
-    // Fuse detonation every 15s
+    // Fuse detonation eliminates the carrier!
     if (this.hpFuseRemainingMs <= 0) {
       const detonated = this.runners[this.hpCarrierIdx];
       this.sound.playDetonation();
-      this.spawnBurst(detonated.x, 0.9, detonated.z, 0xef4444, 26, 5.2);
-      this.spawnBurst(detonated.x, 0.9, detonated.z, 0xfacc15, 14, 3.6);
+      if (detonated) {
+        this.spawnBurst(detonated.x, 0.9, detonated.z, 0xef4444, 26, 5.2);
+        this.spawnBurst(detonated.x, 0.9, detonated.z, 0xfacc15, 14, 3.6);
+      }
       this.hitstopMs = 60;
       this.shakeTrauma = 1.0;
 
+      // Detach bomb from eliminated carrier
+      if (this.hpBombRig && this.hpBombRig.group.parent) {
+        this.hpBombRig.group.parent.remove(this.hpBombRig.group);
+      }
+
       this.runners.forEach((r, idx) => {
+        if (r.eliminated) return;
         if (idx === this.hpCarrierIdx) {
-          r.statusTag = 'DETONATED';
-          r.rulingSummary = 'DETONATED';
+          r.eliminated = true;
+          r.statusTag = 'ELIMINATED';
+          r.rulingSummary = `ELIMINATED F${this.hpFuseNum + 1}`;
+          r.submittedAtMs = Math.round(this.elapsedMs);
           r.hitFlashMs = 350;
           if (r.participant.isHuman) {
-            this.triggerBanner('DETONATED — 0 PTS', 'bad');
+            this.triggerBanner('BLOWN UP — ELIMINATED', 'bad');
           }
         } else {
           r.roundRaw += 60;
@@ -2135,12 +2413,28 @@ export class ArenaEngine {
         }
       });
 
-      // Arm Fuse #2 if time remains
+      const survivors = this.getActiveRunners();
+      if (survivors.length <= 1) {
+        if (survivors.length === 1) {
+          survivors[0].roundRaw += 40;
+          survivors[0].statusTag = 'WINNER +40';
+          survivors[0].rulingSummary = 'LAST STANDING';
+          this.triggerBanner(`${survivors[0].participant.handle} WINS!`, 'ok');
+        }
+        this.emitHudSnapshot();
+        this.finishRound();
+        return;
+      }
+
+      // Arm next fuse (escalating: 15s -> 12s -> 10s) on a surviving runner
       this.hpFuseNum++;
-      this.hpFuseRemainingMs = 15000;
+      const durations = [15000, 12000, 10000];
+      this.hpFuseDurationMs = durations[Math.min(durations.length - 1, this.hpFuseNum)];
+      this.hpFuseRemainingMs = this.hpFuseDurationMs;
       this.hpLastBeepStep = -1;
       this.hpTagCooldownMs = 900;
-      this.hpCarrierIdx = seededInitialCarrier(this.roundSeed, this.hpFuseNum);
+      const pick = seededInitialCarrier(this.roundSeed, this.hpFuseNum) % survivors.length;
+      this.hpCarrierIdx = survivors[pick].seatIndex;
       this.attachBombToRunner(this.hpCarrierIdx);
       this.emitHudSnapshot();
     }
@@ -2148,6 +2442,10 @@ export class ArenaEngine {
 
   private syncRunnerMeshes(dt: number): void {
     for (const r of this.runners) {
+      const hideCompletely = r.eliminated && !r.dropped;
+      r.rig.group.visible = !hideCompletely;
+      if (hideCompletely) continue;
+
       r.rig.group.position.set(r.x, r.y, r.z);
       r.rig.group.rotation.y = r.facing;
 
@@ -2204,9 +2502,11 @@ export class ArenaEngine {
   }
 
   private finishRound(): void {
+    if (this.mode === 'frozen') return;
     this.mode = 'frozen';
     this.emitHudSnapshot();
 
+    const roundDur = this.getRoundDurationMs();
     const results = new Map<
       string,
       { rawDelta: number; submittedAtMs: number; ruling: string; payloadSummary: string }
@@ -2214,7 +2514,7 @@ export class ArenaEngine {
     for (const r of this.runners) {
       results.set(r.participant.id, {
         rawDelta: r.roundRaw,
-        submittedAtMs: r.submittedAtMs > 0 ? r.submittedAtMs : Math.round(ROUND_DURATION_MS),
+        submittedAtMs: r.submittedAtMs > 0 ? r.submittedAtMs : Math.round(roundDur),
         ruling: r.rulingSummary === 'READY' ? `${r.roundRaw >= 0 ? '+' : ''}${r.roundRaw} PTS` : r.rulingSummary,
         payloadSummary: `${this.activeGameId}:s${r.seatIndex}`,
       });
@@ -2223,7 +2523,10 @@ export class ArenaEngine {
   }
 
   private emitHudSnapshot(): void {
-    const timeRemainingMs = Math.max(0, ROUND_DURATION_MS - this.elapsedMs);
+    const roundDur = this.getRoundDurationMs();
+    const timeRemainingMs = Math.max(0, roundDur - this.elapsedMs);
+    const survivorsLeft = this.getActiveRunners().length;
+
     const seats: LiveSeatHud[] = this.runners.map((r) => ({
       id: r.participant.id,
       handle: r.participant.handle,
@@ -2235,7 +2538,8 @@ export class ArenaEngine {
       totalWeighted: r.participant.totalWeightedScore,
       globalRank: r.participant.globalRank,
       statusTag: r.statusTag,
-      hasBomb: this.activeGameId === 'hot_potato' && r.seatIndex === this.hpCarrierIdx,
+      hasBomb: this.activeGameId === 'hot_potato' && !r.eliminated && r.seatIndex === this.hpCarrierIdx,
+      eliminated: r.eliminated,
       lockedPad: r.lockedPad,
     }));
 
@@ -2254,95 +2558,160 @@ export class ArenaEngine {
     };
 
     if (this.activeGameId === 'circuit_breaker' && this.cbSpec) {
-      snapshot.phaseLabel = `TICK ${this.cbTickIdx + 1}`;
-      snapshot.cueTitle = this.cbSpec.targetLabel;
+      const activeMode = this.cbFlipped && this.cbSpec.flippedMode ? this.cbSpec.flippedMode : this.cbSpec.mode;
+      const activeLabel = this.cbFlipped && this.cbSpec.flippedTargetLabel ? this.cbSpec.flippedTargetLabel : this.cbSpec.targetLabel;
+      const activeColor = this.cbFlipped && this.cbSpec.flippedTargetColorHex ? this.cbSpec.flippedTargetColorHex : this.cbSpec.targetColorHex;
+      const validIdx =
+        this.cbFlipped && this.cbSpec.flippedValidPadIndex !== undefined
+          ? this.cbSpec.flippedValidPadIndex
+          : this.cbSpec.validPadIndex;
+
+      snapshot.phaseLabel = `TICK ${this.cbTickIdx + 1}${this.cbHumanStreak >= 2 ? ` · x${this.cbHumanStreak}` : ''}`;
+      snapshot.cueTitle = activeLabel;
       snapshot.cueDetail =
-        this.cbSpec.mode === 'FREEZE'
-          ? 'Do not move until next tick'
-          : this.cbSpec.mode === 'INK'
-            ? 'Match font ink color, ignore the word'
-            : 'Stand on pad with highest voltage';
-      snapshot.cueAccentHex = this.cbSpec.targetColorHex;
+        activeMode === 'FREEZE'
+          ? 'DO NOT TAP — hold still to survive!'
+          : activeMode === 'INK'
+            ? 'Tap font INK color · Ignore the word!'
+            : activeMode === 'WORD'
+              ? 'Tap the WORD text · Ignore ink color!'
+              : activeMode === 'LOWEST'
+                ? 'REVERSE! Tap the LOWEST voltage!'
+                : 'Tap the HIGHEST voltage!';
+      snapshot.cueAccentHex = activeColor;
       snapshot.waveIndex = this.cbTickIdx + 1;
-      snapshot.waveTotal = 8;
+      snapshot.waveTotal = 18;
       snapshot.waveProgress = Math.min(1, this.cbTickElapsedMs / this.cbTickDurationMs);
+      snapshot.intensityFlash =
+        this.cbBreachFlashMs > 0
+          ? 'breach'
+          : this.cbFlipFlashMs > 0
+            ? 'flip'
+            : activeMode === 'FREEZE'
+              ? 'freeze'
+              : timeRemainingMs <= 5000
+                ? 'urgent'
+                : null;
       snapshot.circuitCue = {
-        mode: this.cbSpec.mode,
-        targetLabel: this.cbSpec.targetLabel,
-        targetColorHex: this.cbSpec.targetColorHex,
+        mode: activeMode,
+        targetLabel: activeLabel,
+        targetColorHex: activeColor,
         tickRemainingMs: Math.max(0, this.cbTickDurationMs - this.cbTickElapsedMs),
+        tickDurationMs: this.cbTickDurationMs,
+        flipped: this.cbFlipped,
+        streak: this.cbHumanStreak,
+        lastReactionMs: this.cbLastReactionMs,
+        humanChoice: this.cbHumanChoice,
+        humanResult: this.cbHumanResult,
+        validPadIndex: this.cbHumanResult !== 'pending' ? validIdx : -1,
+        pads: this.cbSpec.pads.map((p, index) => ({ index, ...p })),
       };
     } else if (this.activeGameId === 'bottle_chime' && this.bcSpec) {
-      const listening = this.bcCueStep < 4;
-      snapshot.phaseLabel = listening ? 'REFERENCE AUDIO' : 'SPRINT TO PAD';
-      snapshot.cueTitle =
-        this.bcCueStep === 0
-          ? `REF ${Math.round(this.bcSpec.targetHz)} HZ`
-          : this.bcCueStep >= 1 && this.bcCueStep <= 3
-            ? `BOTTLE ${this.bcCueStep}: ${Math.round(this.bcSpec.bottlesHz[this.bcCueStep - 1])} HZ`
-            : 'MATCH REFERENCE CHIME';
-      snapshot.cueDetail = listening
-        ? 'Watch liquid level & listen to striker'
-        : 'Move to pad 1, 2, or 3 (or press 1/2/3)';
+      const winner = this.bcWinnerIdx !== null ? this.runners[this.bcWinnerIdx] : null;
+      const selElapsed = this.bcPhase === 'selecting' ? this.bcWaveElapsedMs - this.bcSelectStartMs : 0;
+      const selRemaining = Math.max(0, this.bcSelectWindowMs - selElapsed);
+      snapshot.phaseLabel = `ROUND ${this.bcWaveIdx + 1}/${this.bcTotalRounds}`;
+      if (this.bcPhase === 'playing_bottles') {
+        snapshot.cueTitle =
+          this.bcBottleStep >= 0
+            ? `BOTTLE ${this.bcBottleStep + 1} · ${BOTTLE_COLORS[this.bcBottleStep].name.toUpperCase()}`
+            : 'LISTEN TO BOTTLES';
+        snapshot.cueDetail = 'Watch colors & remember each note';
+      } else if (this.bcPhase === 'covering') {
+        snapshot.cueTitle = 'COVERING BOTTLES';
+        snapshot.cueDetail = 'Concealing all 3 bottles before target note';
+      } else if (this.bcPhase === 'playing_target') {
+        snapshot.cueTitle = 'TARGET NOTE';
+        snapshot.cueDetail = 'Listen closely while bottles are covered';
+      } else if (this.bcPhase === 'selecting') {
+        snapshot.cueTitle = 'PICK YOUR BOTTLE';
+        snapshot.cueDetail = 'Bottle in your box auto-locks at 0.0s';
+      } else {
+        snapshot.cueTitle = winner ? `${winner.participant.handle} +1 PT` : 'REVEAL';
+        snapshot.cueDetail = `Answer: ${BOTTLE_COLORS[this.bcSpec.correctIndex].name} bottle`;
+      }
       snapshot.cueAccentHex = '#EAB308';
       snapshot.waveIndex = this.bcWaveIdx + 1;
-      snapshot.waveTotal = 4;
-      snapshot.waveProgress = Math.min(1, this.bcWaveElapsedMs / this.bcWaveDurationMs);
-      snapshot.pitchBar = {
+      snapshot.waveTotal = this.bcTotalRounds;
+      snapshot.waveProgress =
+        this.bcPhase === 'selecting'
+          ? Math.min(1, selElapsed / this.bcSelectWindowMs)
+          : Math.min(1, this.bcWaveElapsedMs / 12400);
+      snapshot.bottleSelection = {
+        phase: this.bcPhase,
+        roundNumber: this.bcWaveIdx + 1,
+        totalRounds: this.bcTotalRounds,
+        bottlesColors: BOTTLE_COLORS.map((c) => c.hex),
+        bottlesNames: BOTTLE_COLORS.map((c) => c.name),
+        selectedIndex: this.bcSelectedBottle,
+        selectRemainingMs: selRemaining,
+        selectWindowMs: this.bcSelectWindowMs,
+        winnerHandle: winner?.participant.handle ?? null,
+        revealCorrectIndex: this.bcPhase === 'reveal' ? this.bcSpec.correctIndex : null,
         targetHz: this.bcSpec.targetHz,
-        bottlesHz: [...this.bcSpec.bottlesHz],
-        activeIndex: this.bcCueStep === 0 ? -1 : this.bcCueStep >= 1 && this.bcCueStep <= 3 ? this.bcCueStep - 1 : -2,
+        seatPicked: [...this.bcBotPicked],
       };
     } else if (this.activeGameId === 'ebb_flow' && this.efSpec) {
-      snapshot.phaseLabel = this.efSpec.mode === 'ARROWS' ? 'CYAN CUE' : 'AMBER CUE';
+      snapshot.phaseLabel = `${survivorsLeft} LEFT · ${this.efSpec.mode === 'ARROWS' ? 'CYAN' : 'AMBER'}`;
       snapshot.cueTitle =
         this.efSpec.mode === 'ARROWS' ? 'FOLLOW ARROWS' : 'FOLLOW DRIFT';
       snapshot.cueDetail =
         this.efSpec.mode === 'ARROWS'
-          ? 'Enter the lane arrows point toward'
-          : 'Enter the lane the swarm drifts toward';
+          ? `Elimination · Reach lane arrows point (${survivorsLeft} alive)`
+          : `Elimination · Reach lane swarm drifts (${survivorsLeft} alive)`;
       snapshot.cueAccentHex = this.efSpec.mode === 'ARROWS' ? '#38BDF8' : '#EAB308';
       snapshot.waveIndex = this.efCueIdx + 1;
-      snapshot.waveTotal = 12;
+      snapshot.waveTotal = 18;
       snapshot.waveProgress = Math.min(1, this.efCueElapsedMs / this.efSpec.intervalMs);
+      snapshot.intensityFlash = timeRemainingMs <= 5000 ? 'urgent' : null;
       snapshot.ebbCue = {
         mode: this.efSpec.mode,
         arrowDir: this.efSpec.arrowDir,
         driftDir: this.efSpec.driftDir,
         intervalMs: this.efSpec.intervalMs,
+        survivorsLeft,
       };
     } else if (this.activeGameId === 'trapdoor_memory' && this.tmSpec) {
-      snapshot.phaseLabel = this.tmPhase.toUpperCase();
-      snapshot.cueTitle = `FIND ${this.tmSpec.targetIcon.toUpperCase()}`;
-      snapshot.cueDetail =
-        this.tmPhase === 'reveal'
-          ? 'Memorize matching tile positions'
-          : this.tmPhase === 'swap'
-            ? 'Track the moving hatches'
-            : this.tmPhase === 'sprint'
-              ? 'Stand on a safe target tile before drop'
-              : 'Non-target hatches opening';
+      if (this.tmPhase === 'reveal') {
+        const beatNum = Math.max(1, this.tmRevealBeat + 1);
+        snapshot.phaseLabel = `R${this.tmWaveIdx + 1} · ${this.tmSpec.flashCount} TILES`;
+        snapshot.cueTitle = `MEMORIZE (${beatNum}/4)`;
+        snapshot.cueDetail = `Reshuffled! ${this.tmSpec.flashCount} squares per flash · ${survivorsLeft} alive`;
+      } else if (this.tmPhase === 'sprint') {
+        snapshot.phaseLabel = 'RUN TO TARGET';
+        snapshot.cueTitle = `FIND ${this.tmSpec.targetIcon.toUpperCase()}`;
+        snapshot.cueDetail = `Stand on a matching square or fall! (${survivorsLeft} alive)`;
+      } else {
+        snapshot.phaseLabel = 'HATCHES OPEN';
+        snapshot.cueTitle = `TARGET: ${this.tmSpec.targetIcon.toUpperCase()}`;
+        snapshot.cueDetail = `${survivorsLeft} survivor${survivorsLeft === 1 ? '' : 's'} remaining`;
+      }
       snapshot.cueAccentHex = '#FB923C';
       snapshot.waveIndex = this.tmWaveIdx + 1;
-      snapshot.waveTotal = 3;
+      snapshot.waveTotal = 6;
       snapshot.waveProgress = Math.min(1, this.tmWaveElapsedMs / this.tmWaveDurationMs);
       snapshot.trapdoorCue = {
-        targetIcon: this.tmSpec.targetIcon,
+        targetIcon: this.tmPhase === 'reveal' ? null : this.tmSpec.targetIcon,
         phase: this.tmPhase,
+        revealBeat: Math.max(1, this.tmRevealBeat + 1),
+        flashCount: this.tmSpec.flashCount,
+        waveNumber: this.tmWaveIdx + 1,
       };
     } else if (this.activeGameId === 'hot_potato') {
       const carrier = this.runners[this.hpCarrierIdx];
-      snapshot.phaseLabel = `FUSE ${this.hpFuseNum + 1} OF 2`;
+      snapshot.phaseLabel = `FUSE ${this.hpFuseNum + 1} · ${survivorsLeft} LEFT`;
       snapshot.cueTitle = carrier?.participant.isHuman ? 'PASS THE BOMB' : 'AVOID CARRIER';
-      snapshot.cueDetail = `Carrier: ${carrier?.participant.handle ?? '—'} · +10% speed`;
+      snapshot.cueDetail = `Carrier: ${carrier?.participant.handle ?? '—'} · Detonation eliminates!`;
       snapshot.cueAccentHex = this.hpFuseRemainingMs < 5000 ? '#EF4444' : '#F87171';
       snapshot.waveIndex = this.hpFuseNum + 1;
-      snapshot.waveTotal = 2;
-      snapshot.waveProgress = 1 - Math.max(0, this.hpFuseRemainingMs / 15000);
+      snapshot.waveTotal = 3;
+      snapshot.waveProgress = 1 - Math.max(0, this.hpFuseRemainingMs / this.hpFuseDurationMs);
+      snapshot.intensityFlash = this.hpFuseRemainingMs < 5000 ? 'urgent' : null;
       snapshot.fuseBar = {
         fuseNumber: this.hpFuseNum + 1,
         fuseRemainingMs: Math.max(0, this.hpFuseRemainingMs),
         carrierSeatIndex: this.hpCarrierIdx,
+        survivorsLeft,
       };
     }
 

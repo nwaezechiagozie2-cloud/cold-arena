@@ -434,7 +434,7 @@ export function drawTrapdoorIconCanvas(
 
 export function drawCircuitPadCanvas(
   ctx: CanvasRenderingContext2D,
-  mode: 'HIGHEST' | 'INK' | 'FREEZE',
+  mode: 'HIGHEST' | 'LOWEST' | 'INK' | 'WORD' | 'FREEZE',
   value: number,
   word: string,
   inkHex: string,
@@ -449,7 +449,9 @@ export function drawCircuitPadCanvas(
       ? '#112E22'
       : highlight === 'bad'
         ? '#331416'
-        : '#151921';
+        : mode === 'FREEZE'
+          ? '#241013'
+          : '#151921';
   ctx.fillRect(0, 0, w, h);
 
   const borderCol =
@@ -459,7 +461,11 @@ export function drawCircuitPadCanvas(
         ? '#EF4444'
         : mode === 'FREEZE'
           ? '#EF4444'
-          : '#38BDF8';
+          : mode === 'LOWEST'
+            ? '#A78BFA'
+            : mode === 'WORD'
+              ? '#EAB308'
+              : '#38BDF8';
   ctx.strokeStyle = borderCol;
   ctx.lineWidth = highlight === 'none' ? 12 : 20;
   ctx.strokeRect(10, 10, w - 20, h - 20);
@@ -467,21 +473,20 @@ export function drawCircuitPadCanvas(
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
 
-  if (mode === 'HIGHEST') {
-    ctx.fillStyle = '#7E8796';
-    ctx.font = '600 26px "JetBrains Mono", monospace';
-    ctx.fillText('VOLTS', w / 2, 58);
+  if (mode === 'HIGHEST' || mode === 'LOWEST') {
+    ctx.fillStyle = mode === 'LOWEST' ? '#A78BFA' : '#7E8796';
+    ctx.font = '700 26px "JetBrains Mono", monospace';
+    ctx.fillText(mode === 'LOWEST' ? 'LOWEST' : 'VOLTS', w / 2, 58);
     ctx.fillStyle = '#ECEFF4';
     ctx.font = '700 104px "JetBrains Mono", monospace';
     ctx.fillText(String(value), w / 2, 148);
-  } else if (mode === 'INK') {
-    ctx.fillStyle = '#7E8796';
-    ctx.font = '600 24px "JetBrains Mono", monospace';
-    ctx.fillText('INK COLOR', w / 2, 54);
+  } else if (mode === 'INK' || mode === 'WORD') {
+    ctx.fillStyle = mode === 'WORD' ? '#EAB308' : '#7E8796';
+    ctx.font = '700 24px "JetBrains Mono", monospace';
+    ctx.fillText(mode === 'WORD' ? 'WORD TEXT' : 'INK COLOR', w / 2, 54);
     ctx.fillStyle = inkHex;
     ctx.font = '700 60px "Barlow Condensed", sans-serif';
     ctx.fillText(word, w / 2, 144);
-    // Small colored bar reinforcement below word for high legibility
     ctx.fillStyle = inkHex;
     ctx.fillRect(68, 198, w - 136, 12);
   } else {
@@ -490,7 +495,7 @@ export function drawCircuitPadCanvas(
     ctx.fillText('FREEZE', w / 2, 108);
     ctx.fillStyle = '#ECEFF4';
     ctx.font = '600 24px "JetBrains Mono", monospace';
-    ctx.fillText('HOLD STILL', w / 2, 158);
+    ctx.fillText('DO NOT TAP', w / 2, 158);
   }
 }
 
